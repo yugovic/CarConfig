@@ -1,1324 +1,1030 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+import {
+    CARS, COLORS, FINISHES, WHEEL_FINISHES, GLASS_TINTS, INTERIORS, ENVIRONMENTS, CAMERA_VIEWS,
+    DEFAULT_CONFIG, STORAGE_KEYS, log, detectDefaultQuality
+} from './src/config.js';
+import {
+    prepareCarModel, disposeMaterials, applyFinish, applyWheelFinish, applyGlassTint, applyInterior, applyLights
+} from './src/materials.js';
+import { CameraEditor2D } from './src/camera-editor.js';
+import { ReflectionEnvironment, ContactShadow, Headlights, createFloorReflection, Cutaway } from './src/stage.js';
+import { CameraTween, MovieDirector } from './src/cinematics.js';
+import { CanvasRecorder, isRecordingSupported } from './src/recorder.js';
+import { createComposer } from './src/postprocessing.js';
+import { readStateFromURL, writeStateToURL, copyShareLink, downloadScreenshot } from './src/share.js';
+
+/** 車体のおおよその中心。車種ごとの差は表示時に carBox から求め直す */
+const CAR_CENTER = new THREE.Vector3(0, 0.4, 0.53);
+
+const gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 
 class CarConfigurator {
     constructor() {
-        console.log('\n\n========== CarConfigurator Constructor Started ==========');
-        console.log('Document readyState:', document.readyState);
-        console.log('Document body:', document.body);
-        
         this.container = document.getElementById('canvas-container');
         this.loadingScreen = document.getElementById('loading');
-        
-        console.log('Canvas container found:', this.container);
-        console.log('Loading screen found:', this.loadingScreen);
-        
+
         this.scene = null;
         this.camera = null;
         this.renderer = null;
         this.controls = null;
+        this.post = null;               // ポストプロセス（高画質時のみ）
+        this.carBox = new THREE.Box3(new THREE.Vector3(-0.54, 0, -0.75), new THREE.Vector3(0.54, 0.8, 1.81));
+        this.lightsOn = false;
+        this.awakeUntil = 0;            // この時刻までは毎フレーム描画する
+        this.frameTimes = [];
+
+        // 車両
         this.carModel = null;
-        this.loadedModels = {}; // 読み込み済みモデルを保存
-        this.carParts = {
-            body: [],
-            wheels: [],
-            interior: [],
-            glass: [],
-            paintBody: [] // Add paintBody to carParts
-        };
-        
-        this.currentConfig = {
-            carModel: 'DaimlerV8',
-            bodyColor: '#052e1c'  // ブリティッシュグリーン初期値
-        };
-        
-        this.availableCars = {
-            'DaimlerV8': './Assets/DaimlerV8.glb',
-            'JaguarXJ8': './Assets/JaguarXJ8.glb',
-            'JaguarXJR': './Assets/JaguarXJR.glb',
-            'JaguarSuperV8': './Assets/JaguarSuperV8.glb',
-            'JaguarXJSovereign': './Assets/JaguarXJSovereign.glb',
-            'JaguarXJSports': './Assets/JaguarXJSports.glb'
-        };
-        
-        // ガレージの設定
-        this.garageSettings = {
-            scale: 0.5,
-            height: 0.6,
-            x: 1.3,
-            z: 1.0,
-            rotation: 0,
-            shadowFloorY: 0.02,  // 影受け床のY位置オフセット
-            shadowFloorOpacity: 0.5,
-            shadowFloorVisible: true
-        };
+        this.carParts = null;           // 分類済みパーツ
+        this.carMaterials = [];         // 表示中の車で生成したマテリアル（解放用）
+        this.paintMaterial = null;
+        this.loadedModels = {};         // 読み込み済み GLTF シーン
+        this.loadingModels = {};        // 読み込み中の Promise
+        this.availableCars = Object.fromEntries(Object.entries(CARS).map(([k, v]) => [k, v.file]));
+
+        // 設定（URL パラメータで上書き可能）
+        this.currentConfig = { ...DEFAULT_CONFIG, ...readStateFromURL() };
+        this.quality = detectDefaultQuality();
+        this.qualityLocked = new URLSearchParams(location.search).has('quality');
+
+        // 環境
+        this.environmentModels = {};    // 読み込み済みガレージモデル
         this.garageModel = null;
-        this.shadowFloor = null;  // 影受け専用床の参照
-        this.shadowFloorMaterial = null;
-        
-        // カメラ設定
-        this.cameraSettings = {
-            fov: 30
-        };
-        
-        this.cameraPositions = {
-            front: { x: -3, y: 1.2, z: -3 },  // フロントビュー（車の前方）
-            side: { x: 3.5, y: 1.2, z: 0 },
-            rear: { x: 3, y: 1.2, z: 3 }      // リアビュー（車の後方）
-        };
-        
-        this.loadingProgress = {
-            total: Object.keys(this.availableCars).length,
-            loaded: 0
-        };
-        
-        // アニメーション関連のプロパティ
+        this.garageSettings = { ...ENVIRONMENTS[this.currentConfig.environment].transform };
+        this.shadowFloor = null;
+        this.studioFloor = null;
+
+        // カメラ
+        this.cameraSettings = { fov: 30 };
+        this.cameraPositions = CAMERA_VIEWS;
+        this.autoRotateEnabled = true;
+        this.idleDelay = 6000;
+        this.lastInteraction = performance.now();
+        this.firstDisplay = true;
+
+        // ムービー
         this.moviePlaying = false;
-        this.animationProgress = 0;
-        this.animationDuration = 30000; // 30秒
-        this.animationStartTime = 0;
-        this.animationId = null;
-        
-        // カメラエディター関連のプロパティ
+
+        // カメラエディター
         this.cameraEditor = null;
         this.cameraPreviewActive = false;
-        
+
         this.init();
     }
-    
+
     init() {
         this.setupScene();
         this.setupCamera();
         this.setupRenderer();
         this.setupLighting();
         this.setupControls();
-        this.loadEnvironment();
-        this.preloadAllModels();
+        this.cutaway = new Cutaway();
+        this.setupFloor();
+        this.setupStage();
+        this.setupMovie();
+        this.setQuality(this.quality, false);
+
+        this.buildUI();
+        this.setupEventListeners();
+        this.setupCameraEditor();
+        this.initializeUI();
+
+        this.setEnvironment(this.currentConfig.environment);
+        this.loadCars();
         this.animate();
-        
-        // DOMが完全に読み込まれた後にイベントリスナーとUIを初期化
-        console.log('Setting up DOM-dependent features...');
-        console.log('Current readyState:', document.readyState);
-        
-        // 少し遅延させて実行
-        setTimeout(() => {
-            console.log('\n=== Delayed initialization start ===');
-            this.setupEventListeners();
-            this.setupCameraEditor();
-            this.initializeUI();
-            console.log('=== Delayed initialization complete ===\n');
-        }, 100);
     }
-    
+
+    // ------------------------------------------------------------------
+    // シーン構築
+    // ------------------------------------------------------------------
+
     setupScene() {
         this.scene = new THREE.Scene();
         this.scene.background = new THREE.Color(0x000000);
-        this.scene.fog = new THREE.Fog(0x000000, 10, 50);
-        
+        this.scene.fog = new THREE.Fog(0x000000, 12, 45);
     }
-    
+
     setupCamera() {
         const aspect = this.container.clientWidth / this.container.clientHeight;
-        this.camera = new THREE.PerspectiveCamera(30, aspect, 0.1, 100);
-        // フロントビューを初期位置に設定
+        this.camera = new THREE.PerspectiveCamera(this.cameraSettings.fov, aspect, 0.04, 100);
         this.camera.position.set(-3, 1.2, -3);
-        console.log('Camera initialized - FOV:', this.camera.fov, 'Position:', this.camera.position.toArray());
+        this.camera.lookAt(0, 0.5, 0);
     }
-    
+
     setupRenderer() {
-        this.renderer = new THREE.WebGLRenderer({ 
+        this.renderer = new THREE.WebGLRenderer({
             antialias: true,
-            alpha: true 
+            powerPreference: 'high-performance'
         });
         this.renderer.setSize(this.container.clientWidth, this.container.clientHeight);
-        this.renderer.setPixelRatio(window.devicePixelRatio);
+        // 高DPI端末での負荷を抑える
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         this.renderer.shadowMap.enabled = true;
-        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-        
-        // デバッグ: レンダラーの影設定を確認
-        console.log('Renderer shadow settings:', {
-            enabled: this.renderer.shadowMap.enabled,
-            type: this.renderer.shadowMap.type
-        });
+        this.renderer.shadowMap.type = THREE.PCFShadowMap;
+        // 光源も車も動かないので、影は車や環境が変わったときだけ描き直す
+        this.renderer.shadowMap.autoUpdate = false;
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = 1.2;
         this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-        
         this.container.appendChild(this.renderer.domElement);
     }
-    
+
     setupLighting() {
-        // ガレージ環境に適した照明
-        const ambientLight = new THREE.AmbientLight(0xffffff, 0.3);
-        this.scene.add(ambientLight);
-        
-        // メインの方向光（天窓からの光を模擬）
-        const directionalLight = new THREE.DirectionalLight(0xffffff, 1.2);
-        directionalLight.position.set(2, 10, 2);
-        directionalLight.castShadow = true;
-        directionalLight.shadow.camera.near = 0.1;
-        directionalLight.shadow.camera.far = 30;
-        directionalLight.shadow.camera.left = -8;
-        directionalLight.shadow.camera.right = 8;
-        directionalLight.shadow.camera.top = 8;
-        directionalLight.shadow.camera.bottom = -8;
-        directionalLight.shadow.mapSize.width = 2048;
-        directionalLight.shadow.mapSize.height = 2048;
-        directionalLight.shadow.bias = -0.001;
-        this.scene.add(directionalLight);
-        
-        // 影をデバッグ用に可視化（開発時のみ）
-        // const helper = new THREE.CameraHelper(directionalLight.shadow.camera);
-        // this.scene.add(helper);
-        
-        // 車にフォーカスしたスポットライト
-        const spotLight1 = new THREE.SpotLight(0xffffff, 0.7);
-        spotLight1.position.set(-5, 5, 3);
-        spotLight1.target.position.set(0, 0.5, 0);
-        spotLight1.angle = Math.PI / 6;
-        spotLight1.penumbra = 0.5;
-        spotLight1.castShadow = true;
-        spotLight1.shadow.mapSize.width = 1024;
-        spotLight1.shadow.mapSize.height = 1024;
-        this.scene.add(spotLight1);
-        this.scene.add(spotLight1.target);
-        
-        const spotLight2 = new THREE.SpotLight(0xffffff, 0.7);
-        spotLight2.position.set(5, 5, -3);
-        spotLight2.target.position.set(0, 0.5, 0);
-        spotLight2.angle = Math.PI / 6;
-        spotLight2.penumbra = 0.5;
-        spotLight2.castShadow = true;
-        spotLight2.shadow.mapSize.width = 1024;
-        spotLight2.shadow.mapSize.height = 1024;
-        this.scene.add(spotLight2);
-        this.scene.add(spotLight2.target);
-        
-        // ガレージの天井灯風のポイントライト
-        const pointLight1 = new THREE.PointLight(0xffffff, 0.3, 10);
-        pointLight1.position.set(0, 4, 5);
-        this.scene.add(pointLight1);
-        
-        const pointLight2 = new THREE.PointLight(0xffffff, 0.3, 10);
-        pointLight2.position.set(0, 4, -5);
-        this.scene.add(pointLight2);
-        
-        
-        console.log('Lighting setup complete');
-    }
-    
-    loadGarage() {
-        const loader = new GLTFLoader();
-        loader.load(
-            './Assets/ScifiGarage.glb',
-            (gltf) => {
-                const garage = gltf.scene;
-                this.garageModel = garage;
-                
-                // ガレージのスケールと位置を初期値で設定
-                this.updateGarageTransform();
+        RectAreaLightUniformsLib.init();
 
-                const floorMeshes = [];
-                
-                // 影やマテリアルの設定
-                garage.traverse((child) => {
-                    if (child.isMesh) {
-                        const name = child.name ? child.name.toLowerCase() : '';
-                        const matName = child.material?.name ? child.material.name.toLowerCase() : '';
-                        const isFloorMesh = name.includes('floor') || name.includes('ground') ||
-                            name.includes('base') || matName.includes('floor') || matName.includes('ground');
+        // 全体の環境光（上下で色味を変える）
+        const hemi = new THREE.HemisphereLight(0xffffff, 0x1a1a1a, 0.35);
+        this.scene.add(hemi);
+        this.hemiLight = hemi;
 
-                        // ガレージは影を落とさず、床メッシュのみ影を受ける
-                        child.castShadow = false;
-                        child.receiveShadow = isFloorMesh;
+        // 主光源。影はこのライトのみが落とす（影付きライトを減らして負荷を抑える）
+        const key = new THREE.DirectionalLight(0xffffff, 1.6);
+        key.position.set(3, 8, 2);
+        key.castShadow = true;
+        key.shadow.camera.near = 0.5;
+        key.shadow.camera.far = 30;
+        key.shadow.camera.left = -2.6;
+        key.shadow.camera.right = 2.6;
+        key.shadow.camera.top = 2.6;
+        key.shadow.camera.bottom = -2.6;
+        key.shadow.mapSize.set(2048, 2048);
+        key.target.position.copy(CAR_CENTER);
+        this.scene.add(key.target);
+        key.shadow.radius = 5;
+        key.shadow.bias = -0.0003;
+        key.shadow.normalBias = 0.008;
+        this.scene.add(key);
+        this.keyLight = key;
 
-                        if (isFloorMesh) {
-                            floorMeshes.push(child);
-                        }
+        // スタジオのソフトボックスを模した面光源。ボディに長いハイライトを作る
+        const overhead = new THREE.RectAreaLight(0xffffff, 5, 5, 1.4);
+        overhead.position.set(0, 3.2, CAR_CENTER.z);
+        overhead.lookAt(0, 0, CAR_CENTER.z);
+        this.scene.add(overhead);
 
-                        // マテリアルの調整
-                        if (child.material) {
-                            child.material.envMapIntensity = 0.5;
-                            if ('emissiveIntensity' in child.material) {
-                                child.material.emissiveIntensity = 0.3; // 強い自己発光を抑えて影を見せる
-                            }
-                            if (child.material.emissive) {
-                                child.material.emissive.multiplyScalar(0.3);
-                            }
-                            child.material.needsUpdate = true;
-                        }
-                    }
-                });
+        // 側面の面光源。下端が床より上に来る高さに置く（床と交差すると硬い境界が出る）
+        const sideL = new THREE.RectAreaLight(0xffffff, 2.5, 1.4, 2.4);
+        sideL.position.set(-3.8, 1.8, CAR_CENTER.z);
+        sideL.lookAt(0, 0.6, CAR_CENTER.z);
+        this.scene.add(sideL);
 
-                this.scene.add(garage);
-                console.log('Garage loaded successfully');
+        const sideR = new THREE.RectAreaLight(0xfff4e6, 2.0, 1.4, 2.4);
+        sideR.position.set(3.8, 1.8, CAR_CENTER.z);
+        sideR.lookAt(0, 0.6, CAR_CENTER.z);
+        this.scene.add(sideR);
 
-                // ガレージモデルの床高さに影床を合わせる
-                let floorBoundingBox = null;
-                if (floorMeshes.length) {
-                    floorBoundingBox = new THREE.Box3();
-                    floorMeshes.forEach(mesh => {
-                        const meshBox = new THREE.Box3().setFromObject(mesh);
-                        floorBoundingBox.union(meshBox);
-                    });
-                }
-                this.alignShadowFloorToGarage(garage, floorBoundingBox);
+        // リムライト（車の輪郭を背景から分離する）
+        const rim = new THREE.SpotLight(0xffffff, 6, 15, Math.PI / 5, 0.6, 1);
+        rim.position.set(-2, 4, 5);
+        rim.target.position.set(0, 0.5, 0);
+        this.scene.add(rim);
+        this.scene.add(rim.target);
+        this.rimLight = rim;
+        this.areaLights = [overhead, sideL, sideR];
+        for (const light of [hemi, key, rim, ...this.areaLights]) light.userData.base = light.intensity;
 
-                // ガレージが読み込まれたら、フォールバックの床とグリッドを非表示
-                if (this.floorMesh) this.floorMesh.visible = false;
-                if (this.gridHelper) this.gridHelper.visible = false;
-            },
-            (progress) => {
-                console.log('Loading garage:', (progress.loaded / progress.total * 100) + '%');
-            },
-            (error) => {
-                console.error('Error loading garage:', error);
-                // エラーの場合はフォールバックの床を表示
-                if (this.floorMesh) this.floorMesh.visible = true;
-                if (this.gridHelper) this.gridHelper.visible = true;
-            }
-        );
-    }
-    
-    updateGarageTransform() {
-        if (!this.garageModel) return;
-        
-        const scale = this.garageSettings.scale;
-        this.garageModel.scale.set(scale, scale, scale);
-        this.garageModel.position.set(
-            this.garageSettings.x,
-            this.garageSettings.height,
-            this.garageSettings.z
-        );
-        this.garageModel.rotation.y = this.garageSettings.rotation * Math.PI / 180;
-        
-        // 影受け床もガレージに合わせて更新
-        if (this.shadowFloor) {
-            this.shadowFloor.position.set(
-                this.garageSettings.x,
-                this.garageSettings.shadowFloorY,
-                this.garageSettings.z
-            );
-            this.shadowFloor.rotation.y = this.garageSettings.rotation * Math.PI / 180;
-            // スケールも調整（ガレージサイズに合わせる）
-            const floorScale = scale * 1.2;
-            this.shadowFloor.scale.set(floorScale, floorScale, floorScale);
-            this.applyShadowFloorSettings();
-        }
+        log('Lighting setup complete');
     }
 
-    alignShadowFloorToGarage(garage, floorBoundingBox = null) {
-        if (!this.shadowFloor || !garage || !floorBoundingBox) return;
-
-        const referenceBox = floorBoundingBox.clone();
-        // 床の上面に少しだけ浮かせて影を描画
-        const autoShadowY = referenceBox.max.y + 0.01;
-
-        // スライダー範囲外の値は採用しない（初期値を維持）
-        const sliderMin = -0.5;
-        const sliderMax = 0.5;
-        if (autoShadowY < sliderMin || autoShadowY > sliderMax) {
-            console.warn('Auto shadow floor height out of range, keeping current setting:', autoShadowY.toFixed(3));
-            return;
-        }
-
-        if (!Number.isFinite(autoShadowY)) {
-            console.warn('Failed to derive shadow floor height from garage bounding box.');
-            return;
-        }
-
-        this.garageSettings.shadowFloorY = autoShadowY;
-        this.updateGarageTransform();
-        this.updateShadowFloorUI();
-
-        console.log('Shadow floor aligned to garage:', autoShadowY.toFixed(3));
-    }
-
-    applyShadowFloorSettings() {
-        if (!this.shadowFloor) return;
-
-        this.shadowFloor.visible = this.garageSettings.shadowFloorVisible;
-
-        if (this.shadowFloorMaterial) {
-            this.shadowFloorMaterial.opacity = this.garageSettings.shadowFloorOpacity;
-            this.shadowFloorMaterial.needsUpdate = true;
-        }
-    }
-    
     setupControls() {
         this.controls = new OrbitControls(this.camera, this.renderer.domElement);
         this.controls.enableDamping = true;
         this.controls.dampingFactor = 0.05;
+        this.controls.enablePan = false;
         this.controls.minDistance = 1.5;
         this.controls.maxDistance = 8;
-        this.controls.maxPolarAngle = Math.PI / 2;
-        this.controls.target.set(0, 0.5, 0);
+        this.controls.maxPolarAngle = Math.PI / 2 - 0.02;
+        this.controls.autoRotateSpeed = 0.6;
+        this.controls.target.copy(CAR_CENTER);
         this.controls.update();
+        this.tween = new CameraTween(this.camera, this.controls, { getCarBox: () => this.carBox });
+        this.controls.addEventListener('change', () => this.wake());
+
+        // 操作があったら自動回転を止める
+        this.controls.addEventListener('start', () => this.noteInteraction());
     }
-    
-    loadEnvironment() {
-        const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-        pmremGenerator.compileEquirectangularShader();
-        
-        new RGBELoader()
-            .load('https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/equirectangular/quarry_01_1k.hdr', (texture) => {
-                const envMap = pmremGenerator.fromEquirectangular(texture).texture;
-                this.scene.environment = envMap;
-                texture.dispose();
-                pmremGenerator.dispose();
-            });
-        
-        // パーキングガレージを読み込み
-        this.loadGarage();
-        
-        // コンクリート調の床（ガレージモデルがない場合のフォールバック）
-        const floorGeometry = new THREE.PlaneGeometry(20, 20);
-        const floorMaterial = new THREE.MeshStandardMaterial({ 
-            color: 0x4a4a4a,
-            roughness: 0.95,
-            metalness: 0.05,
-            normalScale: new THREE.Vector2(0.5, 0.5)
+
+    /** 映り込み・接地影・床の反射・ヘッドライトを用意する */
+    setupStage() {
+        this.reflections = new ReflectionEnvironment(this.renderer, this.scene);
+        this.contactShadow = new ContactShadow(this.renderer);
+        this.contactShadow.group.position.set(CAR_CENTER.x, 0, CAR_CENTER.z);
+        this.scene.add(this.contactShadow.group);
+
+        this.floorReflection = createFloorReflection(CAR_CENTER, this.quality === 'high' ? 1024 : 512);
+        this.floorReflection.hideWhileCapturing = [this.contactShadow.group, this.shadowFloor, this.studioFloor];
+        this.floorReflection.visible = false;
+        this.scene.add(this.floorReflection);
+
+        this.headlights = new Headlights(this.scene);
+        this.headlights.fit(this.carBox);
+        this.refreshReflections('studio');
+    }
+
+    /** いまの背景に合わせて映り込みを作り直す（環境ごとに1回だけ生成して使い回す） */
+    refreshReflections(envId) {
+        const env = ENVIRONMENTS[envId];
+        this.scene.environment = this.reflections.get(envId, {
+            ...env.reflection,
+            center: new THREE.Vector3(CAR_CENTER.x, 0.55, CAR_CENTER.z),
+            hidden: [this.carModel, this.contactShadow.group, this.shadowFloor, this.floorReflection]
         });
-        
-        const floorMesh = new THREE.Mesh(floorGeometry, floorMaterial);
-        floorMesh.rotation.x = -Math.PI / 2;
-        floorMesh.receiveShadow = true;
-        floorMesh.visible = false; // ガレージがある場合は非表示
-        this.floorMesh = floorMesh;
-        
-        // グリッドラインを追加（駐車場のライン風）
-        const gridHelper = new THREE.GridHelper(20, 10, 0x555555, 0x333333);
-        gridHelper.position.y = 0.01;
-        gridHelper.visible = false; // ガレージがある場合は非表示
-        this.gridHelper = gridHelper;
-        
-        this.scene.add(floorMesh);
-        this.scene.add(gridHelper);
-        
-        // 影受け専用の透明な大きな床を追加
-        const shadowFloorGeometry = new THREE.PlaneGeometry(20, 20);
-        const shadowFloorMaterial = new THREE.ShadowMaterial({ 
-            opacity: this.garageSettings.shadowFloorOpacity,
-            color: 0x000000,
-            transparent: true
+        this.applyLighting();
+        this.renderer.shadowMap.needsUpdate = true;
+        this.wake();
+    }
+
+    /** 環境ごとの照明バランス。ヘッドライト点灯中は周囲を落として光を見せる */
+    applyLighting() {
+        const env = ENVIRONMENTS[this.currentConfig.environment];
+        const l = env.lights;
+        const dim = this.lightsOn ? 0.5 : 1;
+        this.hemiLight.intensity = this.hemiLight.userData.base * l.hemi * dim;
+        this.keyLight.intensity = this.keyLight.userData.base * l.key * dim;
+        this.rimLight.intensity = this.rimLight.userData.base * l.rim * dim;
+        this.areaLights.forEach(a => { a.intensity = a.userData.base * l.area * dim; });
+        this.exposure = env.exposure * (this.lightsOn ? 0.72 : 1);
+    }
+
+    setLights(on) {
+        this.lightsOn = on;
+        this.headlights.set(on);
+        if (this.carParts) applyLights(this.carParts.lights.map(p => p.material), on);
+        this.applyLighting();
+        const toggle = document.getElementById('lightsToggle');
+        if (toggle) toggle.checked = on;
+        this.wake();
+    }
+
+    setupMovie() {
+        // 暗転は描画の露出で行う。画面に黒い板を重ねる方法だと録画に残らない
+        this.movieFade = 0;
+        this.movie = new MovieDirector({
+            camera: this.camera,
+            getPresets: () => this.cameraEditor?.presets ?? {},
+            getCarBox: () => this.carBox,
+            onProgress: (p) => {
+                document.querySelectorAll('#movieProgress, #movieProgressTop .progress-bar').forEach(bar => { bar.style.width = `${p * 100}%`; });
+            },
+            onFade: (v) => { this.movieFade = v; },
+            onEnd: () => this.stopMovie()
         });
-        this.shadowFloor = new THREE.Mesh(shadowFloorGeometry, shadowFloorMaterial);
-        this.shadowFloorMaterial = shadowFloorMaterial;
+    }
+
+    setupFloor() {
+        // スタジオ用の光沢床（ガレージ非表示時のみ表示）
+        const floorGeo = new THREE.CircleGeometry(40, 96);
+        const floorMat = new THREE.MeshPhysicalMaterial({
+            color: 0x0a0a0c,
+            roughness: 0.65,
+            metalness: 0.0,
+            clearcoat: 0.3,
+            clearcoatRoughness: 0.6,
+            // 環境マップの反射を切り、面光源のやわらかい映り込みと車の影だけを見せる
+            envMapIntensity: 0.04
+        });
+        this.studioFloor = new THREE.Mesh(floorGeo, floorMat);
+        this.studioFloor.rotation.x = -Math.PI / 2;
+        this.studioFloor.receiveShadow = true;
+        this.studioFloor.visible = false;
+        this.scene.add(this.studioFloor);
+
+        // 影受け専用の透明な床
+        const shadowGeo = new THREE.PlaneGeometry(20, 20);
+        const shadowMat = new THREE.ShadowMaterial({ opacity: 0.45, color: 0x000000, transparent: true, depthWrite: false });
+        this.shadowFloor = new THREE.Mesh(shadowGeo, shadowMat);
         this.shadowFloor.rotation.x = -Math.PI / 2;
         this.shadowFloor.position.y = this.garageSettings.shadowFloorY;
         this.shadowFloor.receiveShadow = true;
-        this.shadowFloor.renderOrder = 1; // draw after garage floor to ensure shadow visibility
-        this.shadowFloor.material.depthWrite = false;
-        this.shadowFloor.material.needsUpdate = true;
-        
-        // デバッグ: 影床の設定を確認
-        console.log('Shadow floor settings:', {
-            position: this.shadowFloor.position.clone(),
-            receiveShadow: this.shadowFloor.receiveShadow,
-            material: shadowFloorMaterial.type,
-            opacity: shadowFloorMaterial.opacity
-        });
-        
+        this.shadowFloor.renderOrder = 1; // ガレージの床より後に描いて影を確実に重ねる
         this.scene.add(this.shadowFloor);
-        this.applyShadowFloorSettings();
+    }
 
-    }
-    
-    preloadAllModels() {
-        console.log('Starting preload of all car models...');
-        this.updateLoadingText(`Loading car models... 0/${this.loadingProgress.total}`);
-        
-        const promises = Object.entries(this.availableCars).map(([carName, modelPath]) => {
-            return this.preloadModel(carName, modelPath);
-        });
-        
-        Promise.all(promises).then(() => {
-            console.log('All models preloaded successfully!');
-            // 最初の車を表示
-            this.displayCar(this.currentConfig.carModel);
-            this.hideLoading();
-        }).catch((error) => {
-            console.error('Error preloading models:', error);
-            this.hideLoading();
-        });
-    }
-    
-    preloadModel(carName, modelPath) {
-        return new Promise((resolve, reject) => {
-            const loader = new GLTFLoader();
-            
-            loader.load(
-                modelPath,
-                (gltf) => {
-                    // モデルを保存
-                    this.loadedModels[carName] = gltf.scene.clone();
-                    this.loadingProgress.loaded++;
-                    this.updateLoadingText(`Loading car models... ${this.loadingProgress.loaded}/${this.loadingProgress.total}`);
-                    console.log(`Preloaded: ${carName}`);
-                    resolve();
-                },
-                (progress) => {
-                    // 個別の進捗は表示しない
-                },
-                (error) => {
-                    console.error(`Error loading ${carName}:`, error);
-                    reject(error);
+    /** 画質モードを切り替える。high はポストプロセス（GTAO・ブルーム・SMAA）を有効化する */
+    setQuality(quality, persist = true) {
+        this.quality = quality;
+        if (quality === 'high') {
+            if (!this.post) {
+                try {
+                    this.post = createComposer(this.renderer, this.scene, this.camera);
+                    // 透かした壁の陰だけが残らないよう、AO用の法線描画でも同じ範囲を抜く
+                    this.cutaway.install(this.post.gtao.normalMaterial);
+                } catch (e) {
+                    console.error('Post-processing unavailable, falling back to standard quality', e);
+                    this.quality = 'low';
                 }
-            );
-        });
-    }
-    
-    updateLoadingText(text) {
-        const loadingText = this.loadingScreen.querySelector('p');
-        if (loadingText) {
-            loadingText.textContent = text;
+            }
+        } else if (this.post) {
+            this.post.dispose();
+            this.post = null;
+        }
+        if (this.keyLight) {
+            const size = this.quality === 'high' ? 2048 : 1024;
+            if (this.keyLight.shadow.mapSize.x !== size) {
+                this.keyLight.shadow.mapSize.set(size, size);
+                if (this.keyLight.shadow.map) {
+                    this.keyLight.shadow.map.dispose();
+                    this.keyLight.shadow.map = null;
+                }
+            }
+        }
+        this.renderer.shadowMap.needsUpdate = true;
+        this.wake();
+        const toggle = document.getElementById('qualityToggle');
+        if (toggle) toggle.checked = this.quality === 'high';
+        if (persist) {
+            try { localStorage.setItem(STORAGE_KEYS.quality, this.quality); } catch (e) { /* ignore */ }
         }
     }
-    
-    loadCarModel(modelName = null) {
-        const carToLoad = modelName || this.currentConfig.carModel;
-        const modelPath = this.availableCars[carToLoad];
-        
-        if (!modelPath) {
-            console.error('Invalid car model:', carToLoad);
+
+    // ------------------------------------------------------------------
+    // 環境（スタジオ／ガレージ）
+    // ------------------------------------------------------------------
+
+    loadEnvironmentModel(envId) {
+        const env = ENVIRONMENTS[envId];
+        if (this.environmentModels[envId]) return this.environmentModels[envId];
+        this.environmentModels[envId] = new Promise((resolve, reject) => {
+            gltfLoader.load(env.model, (gltf) => {
+                const model = gltf.scene;
+                model.traverse((child) => {
+                    if (child.isMesh) {
+                        // 天井が影を落とすと床全体が暗くなり、車の影が埋もれる。影受けは専用床に任せる
+                        child.castShadow = false;
+                        child.receiveShadow = false;
+                        if (child.material) {
+                            child.material.envMapIntensity = env.envMapIntensity ?? 0.5;
+                            this.cutaway.install(child.material);
+                        }
+                    }
+                });
+                model.visible = false;
+                this.scene.add(model);
+                log('Environment loaded:', envId);
+                resolve(model);
+            }, undefined, (error) => {
+                console.error('Error loading environment:', envId, error);
+                delete this.environmentModels[envId];
+                reject(error);
+            });
+        });
+        return this.environmentModels[envId];
+    }
+
+    async setEnvironment(envId) {
+        const env = ENVIRONMENTS[envId];
+        if (!env) return;
+        this.currentConfig.environment = envId;
+        this.garageSettings = { ...env.transform };
+        this.syncGarageSliders();
+        this.scene.background.set(env.background);
+        this.scene.fog.color.set(env.background);
+        if (env.fog) {
+            this.scene.fog.near = env.fog[0];
+            this.scene.fog.far = env.fog[1];
+        }
+
+        if (this.garageModel) this.garageModel.visible = false;
+        this.garageModel = null;
+        this.studioFloor.visible = !env.model;
+        this.floorReflection.visible = !env.model;
+        this.applyLighting();
+        this.wake();
+        this.updateGarageTransform();
+        this.updateActiveOption('.env-option', envId, 'env');
+        writeStateToURL(this.currentConfig);
+
+        if (!env.model) {
+            this.refreshReflections(envId);
             return;
         }
-        
-        // ローディング画面を表示
-        this.loadingScreen.style.display = 'flex';
-        
-        // 既存の車モデルを削除
-        if (this.carModel) {
-            this.scene.remove(this.carModel);
-            this.carModel = null;
-            this.carParts = {
-                body: [],
-                wheels: [],
-                interior: [],
-                glass: [],
-                paintBody: []
-            };
+        try {
+            const model = await this.loadEnvironmentModel(envId);
+            if (this.currentConfig.environment !== envId) return; // 読み込み中に切り替わった
+            this.garageModel = model;
+            model.visible = true;
+            this.updateGarageTransform();
+            this.refreshReflections(envId);
+        } catch (e) {
+            // 読み込みに失敗した場合はスタジオにフォールバック
+            this.studioFloor.visible = true;
+            this.floorReflection.visible = true;
+            this.refreshReflections('studio');
+            this.showToast('背景を読み込めませんでした。スタジオを表示しています');
         }
-        
-        const loader = new GLTFLoader();
-        
-        loader.load(
-            modelPath,
-            (gltf) => {
-                this.carModel = gltf.scene;
-                
-                // モデルのスケールと位置を調整
-                this.carModel.scale.set(0.5, 0.5, 0.5);
-                this.carModel.position.set(0, 0, 0.5);
-                
-                // デバッグ用：モデル構造をコンソールに出力
-                console.log(`=== ${carToLoad} Model Structure ===`);
-                const modelStructure = [];
-                const materialInfo = [];
-                
-                // モデル内のパーツを分類
-                this.carModel.traverse((child) => {
-                    if (child.isMesh || child.isGroup) {
-                        modelStructure.push({
-                            name: child.name,
-                            type: child.type,
-                            hasMaterial: !!child.material,
-                            materialType: child.material ? child.material.type : 'N/A',
-                            position: child.position.clone(),
-                            parent: child.parent ? child.parent.name : 'root'
-                        });
-                    }
-                    
-                    if (child.isMesh) {
-                        child.castShadow = true;
-                        child.receiveShadow = true;
-                        
-                        const name = child.name.toLowerCase();
-                        
-                        // マテリアル情報を収集
-                        if (child.material) {
-                            const materials = Array.isArray(child.material) ? child.material : [child.material];
-                            materials.forEach((mat, index) => {
-                                materialInfo.push({
-                                    meshName: child.name,
-                                    materialName: mat.name || 'unnamed',
-                                    materialIndex: index,
-                                    materialType: mat.type,
-                                    hasMap: !!mat.map,
-                                    mapType: mat.map ? mat.map.type : 'none',
-                                    color: mat.color ? `#${mat.color.getHexString()}` : 'none',
-                                    metalness: mat.metalness,
-                                    roughness: mat.roughness,
-                                    opacity: mat.opacity,
-                                    transparent: mat.transparent
-                                });
-                            });
-                        }
-                        
-                        // paintBody専用パーツの識別（色変更対象）
-                        // パーツ名またはマテリアル名に"paint"または"ペイント"を含む
-                        let isPaintPart = false;
-                        
-                        if (name.includes('paint') || name.includes('ペイント')) {
-                            isPaintPart = true;
-                        } else if (child.material) {
-                            // マテリアル名をチェック
-                            const materials = Array.isArray(child.material) ? child.material : [child.material];
-                            materials.forEach(mat => {
-                                if (mat.name && (mat.name.toLowerCase().includes('paint') || 
-                                    mat.name.includes('ペイント'))) {
-                                    isPaintPart = true;
-                                    console.log('Found paint material:', mat.name, 'on mesh:', child.name);
-                                }
-                            });
-                        }
-                        
-                        if (isPaintPart) {
-                            this.carParts.paintBody.push(child);
-                            console.log('Paint body part found:', child.name);
-                        }
-                        
-                        // ボディパーツの識別 - より広範な条件で識別
-                        const isBodyPart = name.includes('body') || name.includes('chassis') || 
-                            name.includes('paint') || name.includes('exterior') ||
-                            name.includes('hood') || name.includes('trunk') ||
-                            name.includes('bumper') || name.includes('fender') ||
-                            name.includes('panel') || name.includes('shell') ||
-                            // 除外条件: ガラス、ホイール、インテリア、ライトではない
-                            (!name.includes('glass') && !name.includes('window') && 
-                             !name.includes('wheel') && !name.includes('tire') && 
-                             !name.includes('interior') && !name.includes('seat') &&
-                             !name.includes('light') && !name.includes('lamp') &&
-                             child.material && child.material.color);
-                        
-                        if (isBodyPart) {
-                            this.carParts.body.push(child);
-                            console.log('Body part found:', child.name);
-                        }
-                        
-                        // ドアパーツの識別（新規追加）
-                        if (name.includes('door') || name.includes('ドア')) {
-                            if (!this.carParts.doors) this.carParts.doors = [];
-                            this.carParts.doors.push(child);
-                            console.log('Found door:', child.name);
-                        }
-                        
-                        // ホイールパーツの識別
-                        if (name.includes('wheel') || name.includes('tire') || 
-                            name.includes('rim') || name.includes('alloy')) {
-                            this.carParts.wheels.push(child);
-                            console.log('Wheel part found:', child.name);
-                            
-                            // ホイールのマテリアルを調整
-                            if (child.material) {
-                                const materials = Array.isArray(child.material) ? child.material : [child.material];
-                                materials.forEach((mat, index) => {
-                                    console.log(`- Wheel material ${index}: ${mat.type}, name: ${mat.name}, color: ${mat.color ? mat.color.getHexString() : 'none'}`);
-                                    
-                                    // Rim.003マテリアルの特別処理
-                                    if (mat.name === 'Rim.003') {
-                                        console.log('Found Rim.003 material - applying special metallic treatment');
-                                        mat.color = new THREE.Color(0x707070); // より暗めのグレー
-                                        mat.metalness = 0.95;
-                                        mat.roughness = 0.15;
-                                        mat.envMapIntensity = 1.5;
-                                    }
-                                    // タイヤとリムを区別して処理
-                                    else if (name.includes('tire') || name.includes('tyre')) {
-                                        // タイヤ：黒っぽく
-                                        mat.color = new THREE.Color(0x1a1a1a);
-                                        mat.metalness = 0;
-                                        mat.roughness = 0.9;
-                                    } else if (name.includes('rim') || name.includes('alloy') || name.includes('wheel')) {
-                                        // リム：メタリックに
-                                        mat.color = new THREE.Color(0x888888);
-                                        mat.metalness = 0.9;
-                                        mat.roughness = 0.2;
-                                    }
-                                    mat.needsUpdate = true;
-                                });
-                            }
-                        }
-                        
-                        // インテリアパーツの識別
-                        if (name.includes('interior') || name.includes('seat') || 
-                            name.includes('dashboard') || name.includes('steering')) {
-                            this.carParts.interior.push(child);
-                        }
-                        
-                        // ガラスパーツの識別
-                        if (name.includes('glass') || name.includes('window') || 
-                            name.includes('windshield')) {
-                            this.carParts.glass.push(child);
-                            if (child.material) {
-                                child.material.transparent = true;
-                                child.material.opacity = child.material.opacity || 0.7;
-                            }
-                        }
-                        
-                        // ライトパーツの識別（新規追加）
-                        if (name.includes('light') || name.includes('lamp') ||
-                            name.includes('headlight') || name.includes('taillight')) {
-                            if (!this.carParts.lights) this.carParts.lights = [];
-                            this.carParts.lights.push(child);
-                        }
-                    }
-                });
-                
-                // モデル構造をコンソールに表示
-                console.table(modelStructure);
-                console.log('Car parts summary:');
-                console.log('- Body parts:', this.carParts.body.length);
-                console.log('- Wheel parts:', this.carParts.wheels.length);
-                console.log('- Interior parts:', this.carParts.interior.length);
-                console.log('- Glass parts:', this.carParts.glass.length);
-                console.log('- Door parts:', this.carParts.doors ? this.carParts.doors.length : 0);
-                console.log('- Light parts:', this.carParts.lights ? this.carParts.lights.length : 0);
-                console.log('- Paint Body parts:', this.carParts.paintBody.length); // Log paintBody parts
-                
-                // マテリアル情報を表示
-                console.log('\n=== Material Information ===');
-                console.table(materialInfo);
-                
-                // テクスチャがない場合の警告
-                const hasTextures = materialInfo.some(mat => mat.hasMap);
-                if (!hasTextures) {
-                    console.warn('警告: このモデルにはテクスチャマップが含まれていません。');
-                }
-                
-                this.scene.add(this.carModel);
-                
-                // Jaguarモデルのマテリアル修正を無効化（不適切な緑色になるため）
-                // if (carToLoad === 'JaguarXJR') {
-                //     console.log('Jaguar XJR用のマテリアル調整を実行中...');
-                //     this.fixJaguarMaterials();
-                // }
-                
-                this.hideLoading();
-                
-                // カメラ位置の調整（フロントビューに）
-                this.camera.position.set(-3, 1.2, -3);
-                this.controls.target.set(0, 0.5, 0);
-                this.controls.update();
-            },
-            (progress) => {
-                const percent = (progress.loaded / progress.total) * 100;
-                console.log(`Loading ${carToLoad}: ${percent.toFixed(0)}%`);
-            },
-            (error) => {
-                console.error(`Error loading ${carToLoad} model:`, error);
-                this.hideLoading();
-                alert('モデルの読み込みに失敗しました。ファイルパスを確認してください。');
-            }
-        );
     }
-    
+
+    updateGarageTransform() {
+        const s = this.garageSettings;
+        if (this.garageModel) {
+            this.garageModel.scale.setScalar(s.scale);
+            this.garageModel.position.set(s.x, s.height, s.z);
+            this.garageModel.rotation.y = s.rotation * Math.PI / 180;
+        }
+        this.shadowFloor.position.set(CAR_CENTER.x, s.shadowFloorY, CAR_CENTER.z);
+        this.shadowFloor.scale.setScalar(ENVIRONMENTS[this.currentConfig.environment].shadowScale ?? 1);
+        // 接地影はタイヤの接地面に合わせ、床の上面からわずかに浮かせる
+        this.contactShadow.group.position.y = Math.max(s.shadowFloorY, 0) + 0.003;
+        this.applyShadowFloorSettings();
+    }
+
+    applyShadowFloorSettings() {
+        const s = this.garageSettings;
+        this.shadowFloor.visible = s.shadowFloorVisible;
+        this.shadowFloor.material.opacity = s.shadowFloorOpacity;
+        this.contactShadow.group.visible = s.shadowFloorVisible;
+        this.wake();
+    }
+
+    /** ガレージ設定モーダルのスライダーを現在値に合わせる */
+    syncGarageSliders() {
+        const s = this.garageSettings;
+        const fields = [
+            ['garageScale', 'garageScaleValue', s.scale, v => v.toFixed(2) + 'x'],
+            ['garageHeight', 'garageHeightValue', s.height, v => v.toFixed(1) + 'm'],
+            ['garageX', 'garageXValue', s.x, v => v.toFixed(1) + 'm'],
+            ['garageZ', 'garageZValue', s.z, v => v.toFixed(1) + 'm'],
+            ['garageRotation', 'garageRotationValue', s.rotation, v => v.toFixed(0) + '°'],
+            ['shadowFloorY', 'shadowFloorYValue', s.shadowFloorY, v => v.toFixed(2) + 'm']
+        ];
+        for (const [sliderId, valueId, value, fmt] of fields) {
+            const slider = document.getElementById(sliderId);
+            const label = document.getElementById(valueId);
+            if (slider) slider.value = value;
+            if (label) label.textContent = fmt(value);
+        }
+        this.updateShadowFloorUI();
+    }
+
+    // ------------------------------------------------------------------
+    // 車両の読み込みと表示
+    // ------------------------------------------------------------------
+
+    loadCarAsset(carName) {
+        if (this.loadedModels[carName]) return Promise.resolve(this.loadedModels[carName]);
+        if (!this.loadingModels[carName]) {
+            const path = this.availableCars[carName];
+            this.loadingModels[carName] = new Promise((resolve, reject) => {
+                gltfLoader.load(path, (gltf) => {
+                    this.loadedModels[carName] = gltf.scene;
+                    this.setCardState(carName, 'loaded');
+                    log('Loaded:', carName);
+                    resolve(gltf.scene);
+                }, (e) => {
+                    if (this.firstDisplay && e.total) this.setLoadProgress(e.loaded / e.total);
+                }, (error) => {
+                    console.error(`Error loading ${carName}:`, error);
+                    delete this.loadingModels[carName];
+                    this.setCardState(carName, 'error');
+                    reject(error);
+                });
+            });
+        }
+        return this.loadingModels[carName];
+    }
+
+    /** 選択中の車を最優先で読み込んで表示し、残りは裏で順次読み込む */
+    async loadCars() {
+        const first = this.currentConfig.carModel;
+        this.updateLoadingText(`${CARS[first].name} を読み込み中...`);
+        try {
+            await this.displayCar(first);
+        } catch (e) {
+            this.updateLoadingText('モデルの読み込みに失敗しました');
+            return;
+        }
+        this.hideLoading();
+
+        for (const name of Object.keys(CARS)) {
+            if (name === first) continue;
+            try { await this.loadCarAsset(name); } catch (e) { /* 個別に失敗しても継続 */ }
+        }
+    }
+
+    setLoadProgress(ratio) {
+        const bar = document.getElementById('loadBar');
+        if (bar) bar.style.width = `${Math.round(ratio * 100)}%`;
+    }
+
+    updateLoadingText(text) {
+        const loadingText = this.loadingScreen.querySelector('p');
+        if (loadingText) loadingText.textContent = text;
+    }
+
     hideLoading() {
-        setTimeout(() => {
-            this.loadingScreen.style.display = 'none';
-        }, 500);
+        this.loadingScreen.classList.add('hidden');
+        setTimeout(() => { this.loadingScreen.style.display = 'none'; }, 500);
     }
-    
-    fixJaguarMaterials() {
-        this.carModel.traverse((child) => {
-            if (child.isMesh && child.material) {
-                const name = child.name.toLowerCase();
-                const materials = Array.isArray(child.material) ? child.material : [child.material];
-                
-                materials.forEach((mat, index) => {
-                    // マテリアルが正しく表示されるように調整
-                    if (mat.type === 'MeshStandardMaterial' || mat.type === 'MeshPhysicalMaterial') {
-                        // ボディパーツの判定
-                        const isBody = name.includes('cube012') && index === 0;
-                        const isChrome = name.includes('cube012') && (index === 1 || index === 2);
-                        const isGlass = mat.transparent || mat.opacity < 1;
-                        const isBrake = name.includes('brake');
-                        const isWheel = name.includes('circle');
-                        
-                        if (isBody) {
-                            // ボディ色をジャガーグリーンに
-                            mat.color = new THREE.Color(0x1B4332);
-                            mat.metalness = 0.9;
-                            mat.roughness = 0.2;
-                        } else if (isChrome) {
-                            // クロームパーツ
-                            mat.color = new THREE.Color(0xffffff);
-                            mat.metalness = 1.0;
-                            mat.roughness = 0.05;
-                        } else if (isGlass) {
-                            // ガラスパーツ
-                            mat.color = new THREE.Color(0x88aaff);
-                            mat.metalness = 0.1;
-                            mat.roughness = 0;
-                            mat.transparent = true;
-                            mat.opacity = 0.4;
-                        } else if (isBrake) {
-                            // ブレーキ
-                            mat.color = new THREE.Color(0xff0000);
-                            mat.metalness = 0.8;
-                            mat.roughness = 0.3;
-                        } else if (isWheel) {
-                            // ホイール
-                            if (mat.metalness > 0.5) {
-                                // リム部分
-                                mat.color = new THREE.Color(0xcccccc);
-                                mat.metalness = 0.95;
-                                mat.roughness = 0.1;
-                            } else {
-                                // タイヤ部分
-                                mat.color = new THREE.Color(0x1a1a1a);
-                                mat.metalness = 0;
-                                mat.roughness = 0.9;
-                            }
-                        } else if (mat.color.getHex() === 0x000000) {
-                            // 純黒色の部分をダークグレーに
-                            mat.color = new THREE.Color(0x1a1a1a);
-                            mat.roughness = 0.8;
-                        }
-                        
-                        // 環境マップの反射を有効化
-                        mat.envMapIntensity = mat.metalness > 0.5 ? 1.5 : 0.5;
-                        
-                        // マテリアルを更新
-                        mat.needsUpdate = true;
-                    }
-                });
-            }
-        });
-        
-        console.log('Jaguarのマテリアル調整が完了しました。');
+
+    setCardState(carName, state) {
+        const card = document.querySelector(`.model-card[data-car="${carName}"]`);
+        if (!card) return;
+        card.classList.remove('loading', 'loaded', 'error');
+        card.classList.add(state);
     }
-    
-    changePaintColor(color) {
-        console.log('Changing paint color to:', color);
-        console.log('Paint body parts count:', this.carParts.paintBody.length);
-        
-        // 現在の設定を更新
-        this.currentConfig.bodyColor = color;
-        
-        if (this.carParts.paintBody.length === 0) {
-            console.warn('No paint body parts found. Checking all mesh names...');
-            // デバッグ: すべてのメッシュ名を出力
-            this.carModel.traverse((child) => {
-                if (child.isMesh) {
-                    console.log('Mesh name:', child.name);
-                }
-            });
-        }
-        
-        this.carParts.paintBody.forEach(part => {
-            console.log('Updating paint for:', part.name);
-            if (part.material) {
-                // マテリアルが配列の場合も考慮
-                const materials = Array.isArray(part.material) ? part.material : [part.material];
-                materials.forEach((mat, index) => {
-                    console.log(`- Material ${index} type:`, mat.type);
-                    // 直接色を設定
-                    if (mat.color) {
-                        mat.color.set(color);
-                        mat.needsUpdate = true;
-                        console.log('- Color updated to:', color);
-                    }
-                });
-            }
-        });
-        
-        // レンダラーを強制更新
-        if (this.renderer) {
-            this.renderer.render(this.scene, this.camera);
-        }
-    }
-    
+
     changeCar(carName) {
-        if (this.availableCars[carName]) {
-            this.currentConfig.carModel = carName;
-            this.displayCar(carName);
-        }
+        if (!this.availableCars[carName]) return;
+        this.displayCar(carName).catch(() => this.showToast(`${CARS[carName].name} を読み込めませんでした`));
     }
-    
-    displayCar(carName) {
-        // 既存の車モデルを削除
-        if (this.carModel) {
-            this.scene.remove(this.carModel);
-            this.carModel = null;
-            this.carParts = {
-                body: [],
-                wheels: [],
-                interior: [],
-                glass: [],
-                paintBody: []
-            };
-        }
-        
-        // 事前読み込み済みのモデルを使用
-        if (this.loadedModels[carName]) {
-            this.carModel = this.loadedModels[carName].clone();
-            
-            // モデルのスケールと位置を調整
-            this.carModel.scale.set(0.5, 0.5, 0.5);
-            this.carModel.position.set(0, 0, 0.5);
-            
-            // モデル処理
-            this.processCarModel(carName);
-            
-            this.scene.add(this.carModel);
-            
-            // カメラ位置の調整（フロントビューに）
-            this.camera.position.set(-3, 1.2, -3);
-            this.controls.target.set(0, 0.5, 0);
-            this.controls.update();
-            
-            // 初期カラーを適用
-            this.changePaintColor(this.currentConfig.bodyColor);
-        } else {
-            console.error('Model not preloaded:', carName);
-        }
+
+    removeCurrentCar() {
+        if (!this.carModel) return;
+        this.scene.remove(this.carModel);
+        disposeMaterials(this.carMaterials);
+        this.carModel = null;
+        this.carParts = null;
+        this.carMaterials = [];
+        this.paintMaterial = null;
     }
-    
-    processCarModel(carName) {
-        // デバッグ用：モデル構造をコンソールに出力
-        console.log(`=== ${carName} Model Structure ===`);
-        const modelStructure = [];
-        const materialInfo = [];
-        
-        // モデル内のパーツを分類
-        this.carModel.traverse((child) => {
-            if (child.isMesh || child.isGroup) {
-                modelStructure.push({
-                    name: child.name,
-                    type: child.type,
-                    hasMaterial: !!child.material,
-                    materialType: child.material ? child.material.type : 'N/A',
-                    position: child.position.clone(),
-                    parent: child.parent ? child.parent.name : 'root'
-                });
-            }
-            
-            if (child.isMesh) {
-                child.castShadow = true;
-                child.receiveShadow = true;
-                
-                // デバッグ: 影設定を確認
-                console.log(`Mesh: ${child.name} - castShadow: ${child.castShadow}, receiveShadow: ${child.receiveShadow}`);
-                
-                const name = child.name.toLowerCase();
-                
-                // マテリアル情報を収集
-                if (child.material) {
-                    const materials = Array.isArray(child.material) ? child.material : [child.material];
-                    materials.forEach((mat, index) => {
-                        materialInfo.push({
-                            meshName: child.name,
-                            materialName: mat.name || 'unnamed',
-                            materialIndex: index,
-                            materialType: mat.type,
-                            hasMap: !!mat.map,
-                            mapType: mat.map ? mat.map.type : 'none',
-                            color: mat.color ? `#${mat.color.getHexString()}` : 'none',
-                            metalness: mat.metalness,
-                            roughness: mat.roughness,
-                            opacity: mat.opacity,
-                            transparent: mat.transparent
-                        });
-                    });
-                }
-                
-                // paintBody専用パーツの識別（色変更対象）
-                let isPaintPart = false;
-                
-                if (name.includes('paint') || name.includes('ペイント')) {
-                    isPaintPart = true;
-                } else if (child.material) {
-                    // マテリアル名をチェック
-                    const materials = Array.isArray(child.material) ? child.material : [child.material];
-                    materials.forEach(mat => {
-                        if (mat.name && (mat.name.toLowerCase().includes('paint') || 
-                            mat.name.includes('ペイント'))) {
-                            isPaintPart = true;
-                            console.log('Found paint material:', mat.name, 'on mesh:', child.name);
-                        }
-                    });
-                }
-                
-                if (isPaintPart) {
-                    this.carParts.paintBody.push(child);
-                    console.log('Paint body part found:', child.name);
-                }
-                
-                // ボディパーツの識別
-                const isBodyPart = name.includes('body') || name.includes('chassis') || 
-                    name.includes('paint') || name.includes('exterior') ||
-                    name.includes('hood') || name.includes('trunk') ||
-                    name.includes('bumper') || name.includes('fender') ||
-                    name.includes('panel') || name.includes('shell') ||
-                    (!name.includes('glass') && !name.includes('window') && 
-                     !name.includes('wheel') && !name.includes('tire') && 
-                     !name.includes('interior') && !name.includes('seat') &&
-                     !name.includes('light') && !name.includes('lamp') &&
-                     child.material && child.material.color);
-                
-                if (isBodyPart) {
-                    this.carParts.body.push(child);
-                    console.log('Body part found:', child.name);
-                }
-                
-                // ドアパーツの識別
-                if (name.includes('door') || name.includes('ドア')) {
-                    if (!this.carParts.doors) this.carParts.doors = [];
-                    this.carParts.doors.push(child);
-                    console.log('Found door:', child.name);
-                }
-                
-                // ホイールパーツの識別
-                if (name.includes('wheel') || name.includes('tire') || 
-                    name.includes('rim') || name.includes('alloy')) {
-                    this.carParts.wheels.push(child);
-                    console.log('Wheel part found:', child.name);
-                    
-                    // ホイールのマテリアルを調整
-                    if (child.material) {
-                        const materials = Array.isArray(child.material) ? child.material : [child.material];
-                        materials.forEach((mat, index) => {
-                            console.log(`- Wheel material ${index}: ${mat.type}, name: ${mat.name}, color: ${mat.color ? mat.color.getHexString() : 'none'}`);
-                            
-                            // Rim.003マテリアルの特別処理
-                            if (mat.name === 'Rim.003') {
-                                console.log('Found Rim.003 material - applying special metallic treatment');
-                                mat.color = new THREE.Color(0x707070); // より暗めのグレー
-                                mat.metalness = 0.95;
-                                mat.roughness = 0.15;
-                                mat.envMapIntensity = 1.5;
-                            }
-                            // タイヤとリムを区別して処理
-                            else if (name.includes('tire') || name.includes('tyre')) {
-                                // タイヤ：黒っぽく
-                                mat.color = new THREE.Color(0x1a1a1a);
-                                mat.metalness = 0;
-                                mat.roughness = 0.9;
-                            } else if (name.includes('rim') || name.includes('alloy') || name.includes('wheel')) {
-                                // リム：メタリックに
-                                mat.color = new THREE.Color(0x888888);
-                                mat.metalness = 0.9;
-                                mat.roughness = 0.2;
-                            }
-                            mat.needsUpdate = true;
-                        });
-                    }
-                }
-                
-                // インテリアパーツの識別
-                if (name.includes('interior') || name.includes('seat') || 
-                    name.includes('dashboard') || name.includes('steering')) {
-                    this.carParts.interior.push(child);
-                }
-                
-                // ガラスパーツの識別
-                if (name.includes('glass') || name.includes('window') || 
-                    name.includes('windshield')) {
-                    this.carParts.glass.push(child);
-                    if (child.material) {
-                        child.material.transparent = true;
-                        child.material.opacity = child.material.opacity || 0.7;
-                    }
-                }
-                
-                // ライトパーツの識別
-                if (name.includes('light') || name.includes('lamp') ||
-                    name.includes('headlight') || name.includes('taillight')) {
-                    if (!this.carParts.lights) this.carParts.lights = [];
-                    this.carParts.lights.push(child);
-                }
-            }
+
+    async displayCar(carName) {
+        this.currentConfig.carModel = carName;
+        this.updateActiveOption('.model-card', carName, 'car');
+        if (!this.loadedModels[carName]) this.setCardState(carName, 'loading');
+
+        const source = await this.loadCarAsset(carName);
+        if (this.currentConfig.carModel !== carName) return; // 読み込み中に別の車が選ばれた
+
+        this.removeCurrentCar();
+
+        // clone() はジオメトリとマテリアルを共有するため、マテリアルは prepareCarModel 内で複製する
+        this.carModel = source.clone();
+        this.carModel.scale.set(0.5, 0.5, 0.5);
+        this.carModel.position.set(0, 0, 0.5);
+
+        const { parts, materials, paintMaterial } = prepareCarModel(this.carModel, {
+            bodyColor: this.currentConfig.bodyColor,
+            finish: this.currentConfig.finish,
+            wheels: this.currentConfig.wheels,
+            glass: this.currentConfig.glass,
+            interior: this.currentConfig.interior
         });
-        
-        // モデル構造をコンソールに表示
-        console.table(modelStructure);
-        console.log('Car parts summary:');
-        console.log('- Body parts:', this.carParts.body.length);
-        console.log('- Wheel parts:', this.carParts.wheels.length);
-        console.log('- Interior parts:', this.carParts.interior.length);
-        console.log('- Glass parts:', this.carParts.glass.length);
-        console.log('- Door parts:', this.carParts.doors ? this.carParts.doors.length : 0);
-        console.log('- Light parts:', this.carParts.lights ? this.carParts.lights.length : 0);
-        console.log('- Paint Body parts:', this.carParts.paintBody.length);
-        
-        // マテリアル情報を表示
-        console.log('\n=== Material Information ===');
-        console.table(materialInfo);
-        
-        // テクスチャがない場合の警告
-        const hasTextures = materialInfo.some(mat => mat.hasMap);
-        if (!hasTextures) {
-            console.warn('警告: このモデルにはテクスチャマップが含まれていません。');
+        this.carParts = parts;
+        this.carMaterials = materials;
+        this.paintMaterial = paintMaterial;
+        this.scene.add(this.carModel);
+
+        this.carBox.setFromObject(this.carModel, true);
+        this.contactShadow.update(this.carModel);
+        this.headlights.fit(this.carBox);
+        applyLights(this.carParts.lights.map(p => p.material), this.lightsOn);
+        this.renderer.shadowMap.needsUpdate = true;
+        this.wake();
+
+        if (this.firstDisplay) {
+            this.firstDisplay = false;
+            this.setCameraView('front', false);
         }
+        this.updateSpecPanel(carName);
+        writeStateToURL(this.currentConfig);
     }
-    
-    
-    
-    setCameraView(view) {
-        const position = this.cameraPositions[view];
-        if (position) {
-            this.camera.position.set(position.x, position.y, position.z);
-            this.controls.target.set(0, 0.5, 0);
+
+    // ------------------------------------------------------------------
+    // カスタマイズ
+    // ------------------------------------------------------------------
+
+    changePaintColor(color) {
+        this.currentConfig.bodyColor = color;
+        if (this.paintMaterial) this.paintMaterial.color.set(color);
+        writeStateToURL(this.currentConfig);
+    }
+
+    changeFinish(finishId) {
+        if (!FINISHES[finishId]) return;
+        this.currentConfig.finish = finishId;
+        if (this.paintMaterial) applyFinish(this.paintMaterial, finishId);
+        this.updateActiveOption('.finish-option', finishId, 'finish');
+        writeStateToURL(this.currentConfig);
+    }
+
+    changeWheelFinish(id) {
+        if (!WHEEL_FINISHES[id]) return;
+        this.currentConfig.wheels = id;
+        if (this.carParts) applyWheelFinish(this.carParts.rim.map(p => p.material), id);
+        this.updateActiveOption('.wheel-option', id, 'wheels');
+        writeStateToURL(this.currentConfig);
+    }
+
+    changeGlassTint(id) {
+        if (!GLASS_TINTS[id]) return;
+        this.currentConfig.glass = id;
+        if (this.carParts) applyGlassTint(this.carParts.glass.map(p => p.material), id);
+        this.updateActiveOption('.glass-option', id, 'glass');
+        writeStateToURL(this.currentConfig);
+    }
+
+    changeInterior(id) {
+        if (!INTERIORS[id]) return;
+        this.currentConfig.interior = id;
+        if (this.carParts) applyInterior(this.carParts.leather.map(p => p.material), id);
+        this.updateActiveOption('.interior-option', id, 'interior');
+        writeStateToURL(this.currentConfig);
+    }
+
+    /** 縦長画面では画角を広げ、車が小さくなりすぎないようにする */
+    viewFov() {
+        return this.camera.aspect < 1 ? Math.max(this.cameraSettings.fov, 44) : this.cameraSettings.fov;
+    }
+
+    /** 車体全体が画面に収まる最短のカメラ位置を、指定方向について求める */
+    fitCamera(direction, fov = this.viewFov()) {
+        const target = this.carBox.getCenter(new THREE.Vector3());
+        const dir = new THREE.Vector3(...direction).normalize();
+        const probe = new THREE.PerspectiveCamera(fov, this.camera.aspect, 0.01, 100);
+        const { min, max } = this.carBox;
+        const corners = [];
+        for (const x of [min.x, max.x]) for (const y of [min.y, max.y]) for (const z of [min.z, max.z]) corners.push(new THREE.Vector3(x, y, z));
+        const v = new THREE.Vector3();
+        const fits = (d) => {
+            probe.position.copy(target).addScaledVector(dir, d);
+            probe.lookAt(target);
+            probe.updateMatrixWorld(true);
+            probe.updateProjectionMatrix();
+            // 上のバーと下のタブに隠れないよう、縦は余裕を多めに取る
+            return corners.every(c => {
+                v.copy(c).applyMatrix4(probe.matrixWorldInverse);
+                if (v.z > -0.05) return false;
+                v.applyMatrix4(probe.projectionMatrix);
+                return Math.abs(v.x) < 0.86 && Math.abs(v.y) < 0.74;
+            });
+        };
+        let lo = 0.8, hi = 30;
+        for (let i = 0; i < 24; i++) {
+            const mid = (lo + hi) / 2;
+            if (fits(mid)) hi = mid; else lo = mid;
+        }
+        return { position: target.clone().addScaledVector(dir, hi), target, fov, distance: hi };
+    }
+
+    setCameraView(view, animate = true) {
+        const preset = this.cameraPositions[view];
+        if (!preset) return;
+        this.noteInteraction();
+        if (this.moviePlaying) this.stopMovie();
+        const shot = this.fitCamera(preset.direction);
+        this.controls.maxDistance = Math.max(8, shot.distance * 1.3);
+        document.querySelectorAll('.view-btn').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+        this.tween.cancel();
+        if (animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            this.tween.to(shot);
+        } else {
+            this.camera.position.copy(shot.position);
+            this.controls.target.copy(shot.target);
+            this.camera.fov = shot.fov;
+            this.camera.updateProjectionMatrix();
             this.controls.update();
         }
+        this.wake();
     }
-    
-    setupEventListeners() {
-        console.log('\n=== Setting up event listeners ===');
-        
-        // まず全てのタブボタンを確認
-        const allTabButtons = document.querySelectorAll('.tab-btn');
-        console.log('All tab buttons in DOM:', allTabButtons.length);
-        allTabButtons.forEach((btn, index) => {
-            console.log(`Tab button ${index}: ${btn.dataset.tab}, classes: ${btn.className}`);
-        });
-        
-        // タブナビゲーション - イベントデリゲーションを使用
-        const tabNavigation = document.querySelector('.tab-navigation');
-        console.log('Tab navigation element:', tabNavigation);
-        console.log('Tab navigation HTML:', tabNavigation?.outerHTML.substring(0, 100) + '...');
-        
-        if (tabNavigation) {
-            // 本来のリスナー
-            tabNavigation.addEventListener('click', (e) => {
-                console.log('\n--- Tab navigation clicked ---');
-                console.log('Event target:', e.target);
-                console.log('Event target classes:', e.target.className);
-                
-                const btn = e.target.closest('.tab-btn');
-                console.log('Closest .tab-btn:', btn);
-                
-                if (!btn) {
-                    console.log('No tab button found, returning');
-                    return;
-                }
-                
-                const tabName = btn.dataset.tab;
-                console.log('Tab name from dataset:', tabName);
-                
-                // タブボタンのアクティブ状態を更新
-                const allTabButtons = document.querySelectorAll('.tab-btn');
-                console.log('All tab buttons found:', allTabButtons.length);
-                allTabButtons.forEach(b => {
-                    console.log(`Removing active from: ${b.dataset.tab}`);
-                    b.classList.remove('active');
-                });
-                btn.classList.add('active');
-                console.log('Added active to:', btn.dataset.tab);
-                
-                // タブパネルの表示を切り替え
-                const allPanels = document.querySelectorAll('.tab-panel');
-                console.log('All tab panels found:', allPanels.length);
-                allPanels.forEach(panel => {
-                    console.log(`Panel ${panel.id} - removing active`);
-                    panel.classList.remove('active');
-                });
-                
-                const targetPanelId = `${tabName}-panel`;
-                console.log('Looking for panel with ID:', targetPanelId);
-                const targetPanel = document.getElementById(targetPanelId);
-                console.log('Target panel found:', targetPanel);
-                
-                if (targetPanel) {
-                    targetPanel.classList.add('active');
-                    console.log('Added active class to panel:', targetPanelId);
-                    console.log('Panel classList after:', targetPanel.classList.toString());
-                    
-                    // パネルの表示状態を確認
-                    const computedStyle = window.getComputedStyle(targetPanel);
-                    console.log('Panel display style:', computedStyle.display);
-                    console.log('Panel visibility:', computedStyle.visibility);
-                    console.log('Panel opacity:', computedStyle.opacity);
-                } else {
-                    console.error('Target panel not found!');
-                }
-                
-                console.log('--- Tab switch complete ---\n');
-            });
-        } else {
-            console.error('Tab navigation element not found!');
-        }
-        
-        // デバッグ用のコードは削除し、正常な動作に戻す
-        
-        // ムービーボタン（下部のタブ内）
-        const movieBtn = document.getElementById('playMovie');
-        if (movieBtn) {
-            movieBtn.addEventListener('click', () => {
-                if (this.moviePlaying) {
-                    this.stopMovie();
-                } else {
-                    this.playMovie();
-                }
-            });
-        }
-        
-        // ムービーボタン（右上）
-        const movieBtnTop = document.getElementById('playMovieTop');
-        if (movieBtnTop) {
-            movieBtnTop.addEventListener('click', () => {
-                if (this.moviePlaying) {
-                    this.stopMovie();
-                } else {
-                    this.playMovie();
-                }
-            });
-        }
-        
-        // モデル選択カード - イベントデリゲーション
+
+    noteInteraction() {
+        this.lastInteraction = performance.now();
+        this.controls.autoRotate = false;
+        this.wake();
+    }
+
+    /** 指定ミリ秒のあいだ描画を続ける。何も動いていないときは描画を止めて電力を節約する */
+    wake(ms = 700) {
+        this.awakeUntil = Math.max(this.awakeUntil, performance.now() + ms);
+    }
+
+    takeScreenshot() {
+        const color = this.currentConfig.bodyColor.replace('#', '');
+        const name = `jaguar-${this.currentConfig.carModel}-${color}.png`;
+        downloadScreenshot(this.renderer.domElement, () => this.renderFrame(), name);
+    }
+
+    async shareLink() {
+        const ok = await copyShareLink(this.currentConfig);
+        this.showToast(ok ? 'リンクをコピーしました' : 'リンクを表示しました');
+    }
+
+    showToast(message) {
+        const toast = document.getElementById('toast');
+        if (!toast) return;
+        toast.textContent = message;
+        toast.classList.add('show');
+        clearTimeout(this.toastTimer);
+        this.toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    // ------------------------------------------------------------------
+    // UI
+    // ------------------------------------------------------------------
+
+    /** 設定データから選択 UI を生成する */
+    buildUI() {
         const modelGrid = document.querySelector('.model-grid');
         if (modelGrid) {
-            modelGrid.addEventListener('click', (e) => {
-                const card = e.target.closest('.model-card');
-                if (!card) return;
-                
-                console.log('Model card clicked:', card.dataset.car);
-                document.querySelectorAll('.model-card').forEach(c => c.classList.remove('active'));
-                card.classList.add('active');
-                this.changeCar(card.dataset.car);
-            });
+            modelGrid.innerHTML = Object.entries(CARS).map(([id, car]) => `
+                <div class="model-card" data-car="${id}" role="button" tabindex="0">
+                    <h3>${car.name}</h3>
+                    <p class="model-spec">${car.engine} · ${car.power}</p>
+                </div>`).join('');
         }
-        
-        // カラーオプション - イベントデリゲーション
+
         const colorGrid = document.querySelector('.color-grid');
         if (colorGrid) {
-            colorGrid.addEventListener('click', (e) => {
+            colorGrid.innerHTML = COLORS.map(c => `
+                <div class="color-option" data-color="${c.hex}" data-finish="${c.finish}" title="${c.name}" role="button" tabindex="0">
+                    <div class="color-circle" style="background-color: ${c.hex};"></div>
+                    <span>${c.name}</span>
+                </div>`).join('');
+        }
+
+        const pill = (cls, id, label, extraStyle = '') =>
+            `<button class="pill ${cls}" data-id="${id}" ${extraStyle}>${label}</button>`;
+
+        const finishRow = document.querySelector('.finish-options');
+        if (finishRow) {
+            finishRow.innerHTML = Object.entries(FINISHES).map(([id, f]) => pill('finish-option', id, f.name)).join('');
+        }
+        const wheelRow = document.querySelector('.wheel-options');
+        if (wheelRow) {
+            wheelRow.innerHTML = Object.entries(WHEEL_FINISHES).map(([id, w]) =>
+                `<button class="pill wheel-option" data-id="${id}"><span class="swatch" style="background:${w.color}"></span>${w.name}</button>`).join('');
+        }
+        const glassRow = document.querySelector('.glass-options');
+        if (glassRow) {
+            glassRow.innerHTML = Object.entries(GLASS_TINTS).map(([id, g]) =>
+                `<button class="pill glass-option" data-id="${id}"><span class="swatch" style="background:${g.color}"></span>${g.name}</button>`).join('');
+        }
+        const interiorRow = document.querySelector('.interior-options');
+        if (interiorRow) {
+            interiorRow.innerHTML = Object.entries(INTERIORS).map(([id, t]) =>
+                `<button class="pill interior-option" data-id="${id}"><span class="swatch" style="background:${t.swatch}"></span>${t.name}</button>`).join('');
+        }
+        const envRow = document.querySelector('.env-options');
+        if (envRow) {
+            envRow.innerHTML = Object.entries(ENVIRONMENTS).map(([id, e]) => pill('env-option', id, e.name)).join('');
+        }
+    }
+
+    updateActiveOption(selector, id, attr) {
+        document.querySelectorAll(selector).forEach(el => {
+            const on = el.dataset[attr === 'car' ? 'car' : (attr === 'color' ? 'color' : 'id')] === id;
+            el.classList.toggle('active', on);
+            el.setAttribute('aria-pressed', on);
+        });
+    }
+
+    updateSpecPanel(carName) {
+        const car = CARS[carName];
+        const panel = document.getElementById('specPanel');
+        if (!car || !panel) return;
+        panel.innerHTML = `
+            <h3>${car.name}</h3>
+            <dl>
+                <dt>年式</dt><dd>${car.years}</dd>
+                <dt>エンジン</dt><dd>${car.engine}</dd>
+                <dt>最高出力</dt><dd>${car.power}</dd>
+                <dt>特徴</dt><dd>${car.note}</dd>
+            </dl>
+            <p class="spec-note">※ 参考値</p>`;
+    }
+
+    initializeUI() {
+        const modelTab = document.querySelector('.tab-btn[data-tab="models"]');
+        const modelPanel = document.getElementById('models-panel');
+        if (modelTab && modelPanel) {
+            modelTab.classList.add('active');
+            modelPanel.classList.add('active');
+        }
+
+        const c = this.currentConfig;
+        this.updateActiveOption('.model-card', c.carModel, 'car');
+        this.updateActiveOption('.color-option', c.bodyColor, 'color');
+        this.updateActiveOption('.finish-option', c.finish, 'finish');
+        this.updateActiveOption('.wheel-option', c.wheels, 'wheels');
+        this.updateActiveOption('.glass-option', c.glass, 'glass');
+        this.updateActiveOption('.interior-option', c.interior, 'interior');
+        this.updateActiveOption('.env-option', c.environment, 'env');
+
+        const colorPicker = document.getElementById('bodyColorPicker');
+        if (colorPicker) colorPicker.value = c.bodyColor;
+
+        const rotateToggle = document.getElementById('autoRotateToggle');
+        if (rotateToggle) rotateToggle.checked = this.autoRotateEnabled;
+
+        this.updateSpecPanel(c.carModel);
+        this.syncGarageSliders();
+    }
+
+    setupEventListeners() {
+        const container = document.querySelector('.configurator-container');
+
+        // タブ切り替え。タッチ端末では hover が効かないため、クリックで開閉もする
+        const tabNavigation = document.querySelector('.tab-navigation');
+        if (tabNavigation) {
+            tabNavigation.addEventListener('click', (e) => {
+                const btn = e.target.closest('.tab-btn');
+                if (!btn) return;
+                const tabName = btn.dataset.tab;
+                const wasActive = btn.classList.contains('active');
+                if (wasActive && container.classList.contains('open')) {
+                    container.classList.remove('open');
+                    return;
+                }
+                container.classList.add('open');
+                document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+                const targetPanel = document.getElementById(`${tabName}-panel`);
+                if (targetPanel) targetPanel.classList.add('active');
+            });
+        }
+        // キャンバス操作でパネルを閉じ、移動中のカメラは手に渡す
+        this.renderer.domElement.addEventListener('pointerdown', () => {
+            container?.classList.remove('open');
+            this.closeDevMenu();
+            this.tween.cancel();
+            document.querySelectorAll('.view-btn').forEach(b => b.classList.remove('active'));
+        });
+
+        // ムービー
+        for (const id of ['playMovie', 'playMovieTop']) {
+            const btn = document.getElementById(id);
+            if (btn) {
+                btn.addEventListener('click', () => {
+                    if (this.moviePlaying) this.stopMovie(); else this.playMovie();
+                });
+            }
+        }
+
+        // モデル選択
+        const modelGrid = document.querySelector('.model-grid');
+        if (modelGrid) {
+            const select = (e) => {
+                const card = e.target.closest('.model-card');
+                if (!card) return;
+                this.changeCar(card.dataset.car);
+            };
+            modelGrid.addEventListener('click', select);
+            modelGrid.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(e); } });
+        }
+
+        // カラー
+        const colorGrid = document.querySelector('.color-grid');
+        if (colorGrid) {
+            const select = (e) => {
                 const option = e.target.closest('.color-option');
                 if (!option) return;
-                
-                console.log('Color option clicked:', option.dataset.color);
                 const color = option.dataset.color;
-                document.querySelectorAll('.color-option').forEach(o => o.classList.remove('active'));
-                option.classList.add('active');
+                this.updateActiveOption('.color-option', color, 'color');
                 this.changePaintColor(color);
-                
-                // カラーピッカーも更新
+                // プリセットカラーには推奨の仕上げを合わせる
+                if (option.dataset.finish) this.changeFinish(option.dataset.finish);
                 const colorPicker = document.getElementById('bodyColorPicker');
-                if (colorPicker) {
-                    colorPicker.value = color;
-                }
-            });
+                if (colorPicker) colorPicker.value = color;
+            };
+            colorGrid.addEventListener('click', select);
+            colorGrid.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(e); } });
         }
-        
-        // カスタムカラーピッカー
+
         const colorPicker = document.getElementById('bodyColorPicker');
         if (colorPicker) {
-            // 初期値を設定
-            colorPicker.value = this.currentConfig.bodyColor;
-            
             colorPicker.addEventListener('input', (e) => {
                 this.changePaintColor(e.target.value);
-                // アクティブなカラーオプションを解除
                 document.querySelectorAll('.color-option').forEach(o => o.classList.remove('active'));
             });
         }
-        
-        // 初期カラーオプションをアクティブに
-        const initialColorOption = document.querySelector(`.color-option[data-color="${this.currentConfig.bodyColor}"]`);
-        if (initialColorOption) {
-            initialColorOption.classList.add('active');
-        }
-        
-        // ビューボタン - イベントデリゲーション
+
+        // 仕上げ・ホイール・ガラス・環境
+        const bindPills = (selector, handler) => {
+            const row = document.querySelector(selector);
+            if (!row) return;
+            row.addEventListener('click', (e) => {
+                const btn = e.target.closest('.pill');
+                if (btn) handler(btn.dataset.id);
+            });
+        };
+        bindPills('.finish-options', id => this.changeFinish(id));
+        bindPills('.wheel-options', id => this.changeWheelFinish(id));
+        bindPills('.glass-options', id => this.changeGlassTint(id));
+        bindPills('.interior-options', id => this.changeInterior(id));
+        bindPills('.env-options', id => this.setEnvironment(id));
+
+        // ビュー
         const viewPresets = document.querySelector('.view-presets');
         if (viewPresets) {
             viewPresets.addEventListener('click', (e) => {
                 const btn = e.target.closest('.view-btn');
-                if (!btn) return;
-                
-                console.log('View button clicked:', btn.dataset.view);
-                this.setCameraView(btn.dataset.view);
+                if (btn) this.setCameraView(btn.dataset.view);
             });
         }
-        
+
+        const rotateToggle = document.getElementById('autoRotateToggle');
+        if (rotateToggle) {
+            rotateToggle.addEventListener('change', (e) => {
+                this.autoRotateEnabled = e.target.checked;
+                this.noteInteraction();
+            });
+        }
+
+        const qualityToggle = document.getElementById('qualityToggle');
+        if (qualityToggle) {
+            qualityToggle.checked = this.quality === 'high';
+            qualityToggle.addEventListener('change', (e) => this.setQuality(e.target.checked ? 'high' : 'low'));
+        }
+
+        document.getElementById('lightsToggle')?.addEventListener('change', (e) => this.setLights(e.target.checked));
+
+        // どこを操作しても、反映が終わるまでは描画を続ける
+        for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'input', 'change', 'click']) {
+            window.addEventListener(type, () => this.wake(), { passive: true, capture: true });
+        }
+
+        // UIを隠して車だけを見る
+        const app = document.getElementById('app');
+        const showUI = () => app.classList.remove('ui-hidden');
+        document.getElementById('hideUI')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.hideUI();
+        });
+        // 視点を回すドラッグでは戻さず、タップとクリックだけで戻す
+        let pressed = null;
+        this.renderer.domElement.addEventListener('pointerdown', (e) => { pressed = [e.clientX, e.clientY]; });
+        this.renderer.domElement.addEventListener('click', (e) => {
+            if (pressed && Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) < 6) showUI();
+        });
+        window.addEventListener('keydown', (e) => {
+            if (e.key.toLowerCase() !== 'h') showUI();
+        }, { capture: true });
+
+        const recordBtn = document.getElementById('recordMovie');
+        if (recordBtn) {
+            recordBtn.hidden = !isRecordingSupported(this.renderer.domElement);
+            recordBtn.addEventListener('click', () => this.recordMovie());
+        }
+
+        // 共有・スクリーンショット
+        document.getElementById('shareLink')?.addEventListener('click', () => this.shareLink());
+        document.getElementById('screenshotBtn')?.addEventListener('click', () => this.takeScreenshot());
+
+        // 開発者メニュー
+        const devMenuBtn = document.getElementById('devMenuBtn');
+        const devMenu = document.getElementById('devMenu');
+        if (devMenuBtn && devMenu) {
+            devMenuBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                devMenu.classList.toggle('open');
+            });
+            devMenu.addEventListener('click', (e) => {
+                const item = e.target.closest('[data-action]');
+                if (!item) return;
+                this.closeDevMenu();
+                if (item.dataset.action === 'camera-editor') this.openModal('editorModal');
+                if (item.dataset.action === 'garage') this.openModal('garageModal');
+            });
+            document.addEventListener('click', (e) => {
+                if (!devMenu.contains(e.target) && e.target !== devMenuBtn) this.closeDevMenu();
+            });
+        }
+
         window.addEventListener('resize', () => {
             const width = this.container.clientWidth;
             const height = this.container.clientHeight;
-            
             this.camera.aspect = width / height;
             this.camera.updateProjectionMatrix();
-            
             this.renderer.setSize(width, height);
+            if (this.post) this.post.setSize(width, height);
+            this.wake();
         });
-        
-        // キーボードショートカット
+
+        // キーボードショートカット（入力中は無視）
         window.addEventListener('keydown', (e) => {
-            if (e.ctrlKey) {
-                if (e.key === 'c') {
-                    e.preventDefault(); // コピー操作を無効化
-                    const modal = document.getElementById('editorModal');
-                    if (modal) {
-                        modal.classList.add('active');
-                        // エディターを初期化（まだ初期化されていない場合）
-                        if (!this.cameraEditor) {
-                            this.setupCameraEditor();
-                        }
-                    }
-                } else if (e.key === 'g') {
-                    e.preventDefault();
-                    const garageModal = document.getElementById('garageModal');
-                    if (garageModal) {
-                        garageModal.classList.add('active');
-                    }
-                }
-            }
+            if (e.ctrlKey || e.metaKey || e.altKey) return; // ブラウザのショートカットを奪わない
+            const tag = (e.target.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+            if (e.shiftKey && e.key.toLowerCase() === 'e') { e.preventDefault(); this.openModal('editorModal'); }
+            else if (e.shiftKey && e.key.toLowerCase() === 'g') { e.preventDefault(); this.openModal('garageModal'); }
+            else if (e.key === 'Escape') { this.closeModal('editorModal'); this.closeModal('garageModal'); }
+            else if (e.key === '1') this.setCameraView('front');
+            else if (e.key === '2') this.setCameraView('side');
+            else if (e.key === '3') this.setCameraView('rear');
+            else if (e.key === '4') this.setCameraView('top');
+            else if (e.key.toLowerCase() === 'l') this.setLights(!this.lightsOn);
+            else if (e.key.toLowerCase() === 'h') app.classList.contains('ui-hidden') ? showUI() : this.hideUI();
         });
-        
-        // モーダルを閉じる
-        const closeModal = document.getElementById('closeModal');
-        if (closeModal) {
-            closeModal.addEventListener('click', () => {
-                const modal = document.getElementById('editorModal');
-                if (modal) {
-                    modal.classList.remove('active');
-                }
-            });
+
+        // モーダル
+        document.getElementById('closeModal')?.addEventListener('click', () => this.closeModal('editorModal'));
+        document.getElementById('closeGarageModal')?.addEventListener('click', () => this.closeModal('garageModal'));
+        for (const id of ['editorModal', 'garageModal']) {
+            const modal = document.getElementById(id);
+            modal?.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('active'); });
         }
-        
-        // カメラエディターモーダルのドラッグ機能を設定
         this.setupModalDragging();
-        
-        // モーダル背景クリックで閉じる
-        const editorModal = document.getElementById('editorModal');
-        if (editorModal) {
-            editorModal.addEventListener('click', (e) => {
-                if (e.target === editorModal) {
-                    editorModal.classList.remove('active');
-                }
-            });
-        }
-        
-        // ガレージモーダルを閉じる
-        const closeGarageModal = document.getElementById('closeGarageModal');
-        if (closeGarageModal) {
-            closeGarageModal.addEventListener('click', () => {
-                const modal = document.getElementById('garageModal');
-                if (modal) {
-                    modal.classList.remove('active');
-                }
-            });
-        }
-        
-        // ガレージモーダル背景クリックで閉じる
-        const garageModal = document.getElementById('garageModal');
-        if (garageModal) {
-            garageModal.addEventListener('click', (e) => {
-                if (e.target === garageModal) {
-                    garageModal.classList.remove('active');
-                }
-            });
-        }
-        
-        // ガレージコントロール
         this.setupGarageControls();
-        
-        // カメラFOVコントロール
+
+        // カメラFOV
         const cameraFOVSlider = document.getElementById('cameraFOV');
         const cameraFOVValue = document.getElementById('cameraFOVValue');
-        
         if (cameraFOVSlider && cameraFOVValue) {
             cameraFOVSlider.addEventListener('input', (e) => {
                 const value = parseFloat(e.target.value);
@@ -1329,7 +1035,102 @@ class CarConfigurator {
             });
         }
     }
-    
+
+    openModal(id) {
+        const modal = document.getElementById(id);
+        if (!modal) return;
+        modal.classList.add('active');
+        if (id === 'editorModal' && !this.cameraEditor) this.setupCameraEditor();
+    }
+
+    closeModal(id) {
+        document.getElementById(id)?.classList.remove('active');
+    }
+
+    hideUI() {
+        document.getElementById('app').classList.add('ui-hidden');
+        document.querySelector('.configurator-container')?.classList.remove('open');
+    }
+
+    closeDevMenu() {
+        document.getElementById('devMenu')?.classList.remove('open');
+    }
+
+    // ------------------------------------------------------------------
+    // 描画ループ
+    // ------------------------------------------------------------------
+
+    renderFrame() {
+        this.floorReflection.needsCapture = true;
+        this.cutaway.update(this.camera, this.currentConfig.environment === 'scifi' ? this.garageModel : null);
+        if (this.currentConfig.environment === 'parking') this.cutaway.clearFront(this.camera, CAR_CENTER);
+        this.renderer.toneMappingExposure = this.exposure * (1 - this.movieFade);
+        if (this.post) this.post.render();
+        else this.renderer.render(this.scene, this.camera);
+    }
+
+    animate(now = performance.now()) {
+        requestAnimationFrame((t) => this.animate(t));
+
+        let moving = this.cameraPreviewActive;
+        if (this.moviePlaying) {
+            this.movie.update(now);
+            moving = true;
+        } else if (this.tween.update(now)) {
+            moving = true;
+        } else if (!this.cameraPreviewActive) {
+            if (this.autoRotateEnabled && !this.controls.autoRotate &&
+                performance.now() - this.lastInteraction > this.idleDelay) {
+                this.controls.autoRotate = true;
+            }
+            this.controls.update();
+            moving = this.controls.autoRotate;
+        }
+        if (this.updateViewShift()) moving = true;
+        if (!moving && performance.now() > this.awakeUntil) {
+            this.lastFrame = null;
+            return;
+        }
+        this.adaptResolution(now);
+        this.renderFrame();
+    }
+
+    /** 縦長画面でパネルを開いたら、隠れない位置まで車を上へずらす。動いている間は true を返す */
+    updateViewShift() {
+        const panel = document.querySelector('.configurator-container');
+        const open = this.camera.aspect < 1 && !this.moviePlaying && panel?.classList.contains('open');
+        const goal = open ? panel.offsetHeight / 2 : 0;
+        const shift = this.viewShift ?? 0;
+        if (shift === goal) return false;
+        this.viewShift = Math.abs(goal - shift) < 0.5 ? goal : shift + (goal - shift) * 0.18;
+        if (this.viewShift) {
+            const { clientWidth: w, clientHeight: h } = this.container;
+            this.camera.setViewOffset(w, h, 0, this.viewShift, w, h);
+        } else {
+            this.camera.clearViewOffset();
+        }
+        return true;
+    }
+
+    /** 描画が追いつかない端末では解像度を段階的に下げる（画質をURLで固定したときは変えない） */
+    adaptResolution(now) {
+        if (this.lastFrame && document.visibilityState === 'visible') this.frameTimes.push(now - this.lastFrame);
+        this.lastFrame = now;
+        if (this.frameTimes.length < 45) return;
+        const median = this.frameTimes.sort((a, b) => a - b)[22];
+        this.frameTimes = [];
+        if (median < 34 || this.qualityLocked || this.recorder) return;
+        const ratio = this.renderer.getPixelRatio();
+        if (ratio > 1) {
+            const next = Math.max(1, ratio - 0.5);
+            this.renderer.setPixelRatio(next);
+            this.post?.setPixelRatio(next);
+        } else if (this.quality === 'high') {
+            this.setQuality('low', false);
+            this.showToast('動作を優先して標準画質に切り替えました');
+        }
+    }
+
     setupGarageControls() {
         const garageScaleSlider = document.getElementById('garageScale');
         const garageScaleValue = document.getElementById('garageScaleValue');
@@ -1421,34 +1222,10 @@ class CarConfigurator {
         const resetButton = document.getElementById('resetGarage');
         if (resetButton) {
             resetButton.addEventListener('click', () => {
-                this.garageSettings = {
-                    scale: 0.5,
-                    height: 0.6,
-                    x: 1.3,
-                    z: 1.0,
-                    rotation: 0,
-                    shadowFloorY: 0.02,
-                    shadowFloorOpacity: 0.5,
-                    shadowFloorVisible: true
-                };
+                this.garageSettings = { ...ENVIRONMENTS[this.currentConfig.environment].transform };
                 
-                // スライダーの値を更新
-                if (garageScaleSlider) garageScaleSlider.value = this.garageSettings.scale;
-                if (garageScaleValue) garageScaleValue.textContent = this.garageSettings.scale.toFixed(2) + 'x';
-                if (garageHeightSlider) garageHeightSlider.value = this.garageSettings.height;
-                if (garageHeightValue) garageHeightValue.textContent = this.garageSettings.height.toFixed(1) + 'm';
-                if (garageXSlider) garageXSlider.value = this.garageSettings.x;
-                if (garageXValue) garageXValue.textContent = this.garageSettings.x.toFixed(1) + 'm';
-                if (garageZSlider) garageZSlider.value = this.garageSettings.z;
-                if (garageZValue) garageZValue.textContent = this.garageSettings.z.toFixed(1) + 'm';
-                if (garageRotationSlider) garageRotationSlider.value = this.garageSettings.rotation;
-                if (garageRotationValue) garageRotationValue.textContent = this.garageSettings.rotation.toFixed(0) + '°';
-                if (shadowFloorYSlider) shadowFloorYSlider.value = this.garageSettings.shadowFloorY;
-                if (shadowFloorYValue) shadowFloorYValue.textContent = this.garageSettings.shadowFloorY.toFixed(2) + 'm';
-                if (shadowFloorOpacitySlider) shadowFloorOpacitySlider.value = this.garageSettings.shadowFloorOpacity;
-                if (shadowFloorOpacityValue) shadowFloorOpacityValue.textContent = this.garageSettings.shadowFloorOpacity.toFixed(2);
-                if (shadowFloorVisibleToggle) shadowFloorVisibleToggle.checked = this.garageSettings.shadowFloorVisible;
-                
+                this.syncGarageSliders();
+
                 // カメラFOVもリセット
                 this.cameraSettings.fov = 30;
                 this.camera.fov = 30;
@@ -1717,391 +1494,72 @@ class CarConfigurator {
     }
     
     playMovie() {
+        this.tween.cancel();
         this.moviePlaying = true;
-        this.animationStartTime = Date.now();
-        this.animationProgress = 0;
-        this.currentPresetIndex = 0; // 現在のプリセットインデックス
-        this.presetStartTime = Date.now(); // プリセット開始時間
-        
-        // UI更新（下部のボタン）
-        const movieBtn = document.getElementById('playMovie');
-        const movieProgress = document.querySelector('.movie-progress');
-        const movieIcon = movieBtn.querySelector('.movie-icon');
-        const movieText = movieBtn.querySelector('.movie-text');
-        
-        if (movieBtn) {
-            movieBtn.classList.add('playing');
-            if (movieIcon) {
-                movieIcon.classList.remove('fa-play');
-                movieIcon.classList.add('fa-pause');
-            }
-            if (movieText) movieText.textContent = 'ムービー停止';
-        }
-        if (movieProgress) movieProgress.classList.add('active');
-        
-        // UI更新（右上のボタン）
-        const movieBtnTop = document.getElementById('playMovieTop');
-        const movieProgressTop = document.getElementById('movieProgressTop');
-        
-        if (movieBtnTop) {
-            movieBtnTop.classList.add('playing');
-        }
-        if (movieProgressTop) {
-            movieProgressTop.classList.add('active');
-        }
-        
-        // OrbitControlsを無効化してカメラの制御を完全に取得
         this.controls.enabled = false;
-        // 現在のカメラ位置を保存
-        this.savedCameraPosition = this.camera.position.clone();
-        this.savedCameraRotation = this.camera.rotation.clone();
-        
-        // アニメーションループ開始
-        this.animateMovieWithPresets();
+        this.controls.autoRotate = false;
+        this.setMovieUI(true);
+        document.querySelector('.configurator-container')?.classList.remove('open');
+        this.movie.start(performance.now());
+    }
+
+    setMovieUI(playing) {
+        for (const id of ['playMovie', 'playMovieTop']) document.getElementById(id)?.classList.toggle('playing', playing);
+        document.querySelector('.movie-progress')?.classList.toggle('active', playing);
+        document.getElementById('movieProgressTop')?.classList.toggle('active', playing);
+        const text = document.querySelector('#playMovie .movie-text');
+        if (text) text.textContent = playing ? 'ムービー停止' : 'ムービー再生';
+    }
+
+    /** ムービーを最初から再生しながら録画し、終わったら動画ファイルとして保存する */
+    async recordMovie() {
+        if (this.recorder) {
+            this.recordCancelled = true;
+            this.stopMovie();
+            return;
+        }
+        if (this.moviePlaying) this.stopMovie();
+        const button = document.getElementById('recordMovie');
+        const label = button?.querySelector('.record-text');
+        this.recordCancelled = false;
+        try {
+            this.recorder = new CanvasRecorder(this.renderer.domElement);
+            const finished = new Promise(resolve => { this.onMovieStopped = resolve; });
+            button?.classList.add('recording');
+            if (label) label.textContent = '録画を中止';
+            this.playMovie();
+            this.recorder.start();
+            await finished;
+            const blob = await this.recorder.stop();
+            if (this.recordCancelled) {
+                this.showToast('録画を中止しました');
+            } else {
+                this.recorder.download(blob, `jaguar-${this.currentConfig.carModel}.${this.recorder.extension}`);
+                this.showToast('動画を保存しました');
+            }
+        } catch (e) {
+            console.error('Recording failed', e);
+            this.showToast('録画に失敗しました');
+            if (this.moviePlaying) this.stopMovie();
+        } finally {
+            this.recorder = null;
+            this.onMovieStopped = null;
+            button?.classList.remove('recording');
+            if (label) label.textContent = '動画を保存';
+        }
     }
     
     stopMovie() {
-        this.moviePlaying = false;
-        
-        // UI更新（下部のボタン）
-        const movieBtn = document.getElementById('playMovie');
-        const movieProgress = document.querySelector('.movie-progress');
-        const progressBar = document.getElementById('movieProgress');
-        const movieIcon = movieBtn?.querySelector('.movie-icon');
-        const movieText = movieBtn?.querySelector('.movie-text');
-        
-        if (movieBtn) {
-            movieBtn.classList.remove('playing');
-            if (movieIcon) {
-                movieIcon.classList.remove('fa-pause');
-                movieIcon.classList.add('fa-play');
-            }
-            if (movieText) movieText.textContent = 'ムービー再生';
-        }
-        if (movieProgress) movieProgress.classList.remove('active');
-        if (progressBar) progressBar.style.width = '0%';
-        
-        // UI更新（右上のボタン）
-        const movieBtnTop = document.getElementById('playMovieTop');
-        const movieProgressTop = document.getElementById('movieProgressTop');
-        const progressBarTop = movieProgressTop?.querySelector('.progress-bar');
-        
-        if (movieBtnTop) {
-            movieBtnTop.classList.remove('playing');
-        }
-        if (movieProgressTop) {
-            movieProgressTop.classList.remove('active');
-        }
-        if (progressBarTop) {
-            progressBarTop.style.width = '0%';
-        }
-        
-        // OrbitControlsを有効化
-        this.controls.enabled = true;
-        
-        // アニメーションIDをクリア
-        if (this.animationId) {
-            cancelAnimationFrame(this.animationId);
-            this.animationId = null;
-        }
-        
-        // カメラを初期位置に戻す
-        this.camera.position.set(-3, 1.2, -3);
-        this.camera.lookAt(0, 0.5, 0);
-        
-        // FOVも元に戻す
-        this.camera.fov = this.cameraSettings.fov;
-        this.camera.updateProjectionMatrix();
-    }
-    
-    animateMovieWithPresets() {
         if (!this.moviePlaying) return;
-        
-        const currentTime = Date.now();
-        const totalElapsed = currentTime - this.animationStartTime;
-        const presetDuration = 5000; // 各プリセット5秒
-        const totalDuration = presetDuration * 3; // 合計15秒
-        
-        this.animationProgress = Math.min(totalElapsed / totalDuration, 1);
-        
-        // プログレスバー更新（下部）
-        const progressBar = document.getElementById('movieProgress');
-        if (progressBar) {
-            progressBar.style.width = `${this.animationProgress * 100}%`;
-        }
-        
-        // プログレスバー更新（右上）
-        const progressBarTop = document.querySelector('#movieProgressTop .progress-bar');
-        if (progressBarTop) {
-            progressBarTop.style.width = `${this.animationProgress * 100}%`;
-        }
-        
-        // 現在のプリセットインデックスを計算
-        const presetIndex = Math.floor((this.animationProgress * 3));
-        
-        // プリセットが切り替わったらカメラエディターを更新
-        if (presetIndex !== this.currentPresetIndex && presetIndex < 3) {
-            this.currentPresetIndex = presetIndex;
-            this.presetStartTime = currentTime;
-            console.log(`Switching to preset ${presetIndex + 1}`);
-        }
-        
-        // 現在のプリセット内での進行状況を計算
-        const presetElapsed = currentTime - this.presetStartTime;
-        const presetProgress = Math.min(presetElapsed / presetDuration, 1);
-        
-        // 現在のプリセットを適用
-        if (this.currentPresetIndex < 3 && this.cameraEditor) {
-            const preset = this.cameraEditor.presets[this.currentPresetIndex + 1];
-            if (preset) {
-                this.applyPresetAnimation(preset, presetProgress);
-            }
-        }
-        
-        if (this.animationProgress < 1) {
-            this.animationId = requestAnimationFrame(() => this.animateMovieWithPresets());
-        } else {
-            // アニメーション終了
-            this.stopMovie();
-        }
+        this.moviePlaying = false;
+        this.movie.stop();
+        this.setMovieUI(false);
+        this.controls.enabled = true;
+        this.onMovieStopped?.();
+        this.setCameraView('front', false);
     }
     
-    applyPresetAnimation(preset, progress) {
-        // プリセットのFOVを適用（最初のフレームのみ）
-        if (progress === 0 && preset.fov !== undefined) {
-            this.camera.fov = preset.fov;
-            this.camera.updateProjectionMatrix();
-        }
-        
-        // 補間タイプに応じた進行率を計算
-        let interpolatedProgress = progress;
-        switch (preset.interpolationType) {
-            case 'easeInOut':
-                interpolatedProgress = this.easeInOutCubic(progress);
-                break;
-            case 'easeIn':
-                interpolatedProgress = progress * progress;
-                break;
-            case 'easeOut':
-                interpolatedProgress = 1 - (1 - progress) * (1 - progress);
-                break;
-        }
-        
-        // カメラ位置を補間
-        const x = this.lerp(preset.startPoint.x, preset.endPoint.x, interpolatedProgress);
-        const y = this.lerp(preset.cameraStartHeight, preset.cameraEndHeight, interpolatedProgress);
-        const z = this.lerp(preset.startPoint.z, preset.endPoint.z, interpolatedProgress);
-        
-        this.camera.position.set(x, y, z);
-        
-        // デバッグログ（詳細）
-        const debugInterval = 0.25; // 0%, 25%, 50%, 75%, 100%でログ出力
-        const shouldLog = progress === 0 || 
-                         Math.abs(progress - 0.25) < 0.01 || 
-                         Math.abs(progress - 0.5) < 0.01 || 
-                         Math.abs(progress - 0.75) < 0.01 || 
-                         Math.abs(progress - 1) < 0.01;
-        
-        if (shouldLog) {
-            console.log(`\n=== ${preset.name} - Progress: ${progress.toFixed(2)} ===`);
-            console.log(`Camera position: x=${x.toFixed(3)}, y=${y.toFixed(3)}, z=${z.toFixed(3)}`);
-            console.log(`Look mode: ${preset.cameraLookMode}, Pan: ${preset.cameraPan}°, Tilt: ${preset.cameraTilt}°`);
-        }
-        
-        // カメラの向きを設定（previewCameraPathと同じロジックを使用）
-        switch (preset.cameraLookMode) {
-            case 'lookAtCar':
-                // 車の中心を見る
-                this.camera.lookAt(0, 0.5, 0);
-                break;
-            case 'lookForward':
-                // 進行方向を見る
-                const dx = preset.endPoint.x - preset.startPoint.x;
-                const dz = preset.endPoint.z - preset.startPoint.z;
-                const length = Math.sqrt(dx * dx + dz * dz);
-                if (length > 0) {
-                    const normalizedDx = dx / length;
-                    const normalizedDz = dz / length;
-                    const lookDistance = 5;
-                    this.camera.lookAt(
-                        x + normalizedDx * lookDistance,
-                        y,
-                        z + normalizedDz * lookDistance
-                    );
-                }
-                break;
-            case 'parallel':
-                // 平行移動（前方固定）
-                this.camera.lookAt(x, y, z - 10);
-                break;
-            case 'angle':
-                // 角度指定
-                const panRad = (preset.cameraPan * Math.PI) / 180;
-                const tiltRad = (preset.cameraTilt * Math.PI) / 180;
-                const distance = 10;
-                
-                // カメラの向きを計算（previewCameraPathと同じ計算式）
-                const lookX = x + distance * Math.sin(panRad) * Math.cos(tiltRad);
-                const lookY = y + distance * Math.sin(tiltRad);
-                const lookZ = z - distance * Math.cos(panRad) * Math.cos(tiltRad);
-                
-                // カメラの向きを設定
-                this.camera.lookAt(lookX, lookY, lookZ);
-                
-                // ムービー再生中はOrbitControlsを更新しない
-                if (!this.moviePlaying && this.controls) {
-                    this.controls.target.set(lookX, lookY, lookZ);
-                }
-                
-                if (shouldLog) {
-                    console.log(`LookAt target: x=${lookX.toFixed(3)}, y=${lookY.toFixed(3)}, z=${lookZ.toFixed(3)}`);
-                    console.log(`Camera forward vector:`, this.camera.getWorldDirection(new THREE.Vector3()).toArray().map(v => v.toFixed(3)));
-                }
-                break;
-            default:
-                // デフォルトは車を見る
-                this.camera.lookAt(0, 0.5, 0);
-                break;
-        }
-    }
     
-    applyCameraAnimation(progress) {
-        // カメラシーケンスを定義
-        const sequences = [
-            // 0-10%: ヒーローショット（遠景から接近）
-            {
-                start: 0,
-                end: 0.1,
-                camera: (t) => {
-                    const distance = this.lerp(8, 4.5, t);
-                    const height = 1.5; // Y座標を固定
-                    const angle = Math.PI * 0.2;
-                    return {
-                        x: Math.sin(angle) * distance,
-                        y: height,
-                        z: Math.cos(angle) * distance,
-                        lookAt: { x: 0, y: 0.5, z: 0 }
-                    };
-                }
-            },
-            // 10-25%: フロントフォーカス（左から右へ平行移動）
-            {
-                start: 0.1,
-                end: 0.25,
-                camera: (t) => {
-                    const distance = 2.5; // 車からの一定距離
-                    const height = 0.8;
-                    const xOffset = this.lerp(-1.5, 1.5, t); // 左から右へ
-                    const zPos = -1.8; // 前方位置で固定
-                    return {
-                        x: xOffset,
-                        y: height,
-                        z: zPos,
-                        lookAt: { x: xOffset * 0.2, y: 0.6, z: 0 } // 車体の前部中心を追従
-                    };
-                }
-            },
-            // 25-40%: サイドプロファイル（横から全体を見せる）
-            {
-                start: 0.25,
-                end: 0.4,
-                camera: (t) => {
-                    const angle = this.lerp(Math.PI * 0.15, Math.PI * 0.5, t);
-                    const distance = this.lerp(2, 5, t);
-                    const height = this.lerp(0.8, 1.2, t);
-                    return {
-                        x: Math.sin(angle) * distance,
-                        y: height,
-                        z: Math.cos(angle) * distance,
-                        lookAt: { x: 0, y: 0.5, z: 0 }
-                    };
-                }
-            },
-            // 40-50%: ホイールフォーカス（前輪から後輪へ平行移動）
-            {
-                start: 0.4,
-                end: 0.5,
-                camera: (t) => {
-                    const distance = 1.8; // ホイールへの距離
-                    const height = 0.3; // ホイールの高さ
-                    const xPos = 2.0; // 車の横位置で固定
-                    const zOffset = this.lerp(-0.8, 0.8, t); // 前輪から後輪へ
-                    return {
-                        x: xPos,
-                        y: height,
-                        z: zOffset,
-                        lookAt: { x: 0.8, y: 0.2, z: zOffset } // ホイール位置を追従
-                    };
-                }
-            },
-            // 50-65%: リアフォーカス（右から左へ平行移動）
-            {
-                start: 0.5,
-                end: 0.65,
-                camera: (t) => {
-                    const distance = 2.5; // 車からの一定距離
-                    const height = 0.8;
-                    const xOffset = this.lerp(1.5, -1.5, t); // 右から左へ
-                    const zPos = 1.8; // 後方位置で固定
-                    return {
-                        x: xOffset,
-                        y: height,
-                        z: zPos,
-                        lookAt: { x: xOffset * 0.2, y: 0.6, z: 0 } // 車体の後部中心を追従
-                    };
-                }
-            },
-            // 65-80%: 高角度俯瞰ショット
-            {
-                start: 0.65,
-                end: 0.8,
-                camera: (t) => {
-                    const angle = this.lerp(Math.PI * 0.85, Math.PI * 1.25, t);
-                    const distance = this.lerp(4, 5, t);
-                    const height = this.lerp(1.5, 4, t);
-                    return {
-                        x: Math.sin(angle) * distance,
-                        y: height,
-                        z: Math.cos(angle) * distance,
-                        lookAt: { x: 0, y: 0.3, z: 0 }
-                    };
-                }
-            },
-            // 80-100%: フィナーレ（カメラが車の周りを回る）
-            {
-                start: 0.8,
-                end: 1,
-                camera: (t) => {
-                    const angle = this.lerp(Math.PI * 1.25, Math.PI * 2.25, t);
-                    const distance = 4.5;
-                    const height = 1.8; // Y座標を固定
-                    return {
-                        x: Math.sin(angle) * distance,
-                        y: height,
-                        z: Math.cos(angle) * distance,
-                        lookAt: { x: 0, y: 0.5, z: 0 }
-                    };
-                }
-            }
-        ];
-        
-        // 現在のシーケンスを見つけて適用
-        for (const seq of sequences) {
-            if (progress >= seq.start && progress <= seq.end) {
-                const localProgress = (progress - seq.start) / (seq.end - seq.start);
-                const smoothProgress = this.easeInOutCubic(localProgress);
-                const pos = seq.camera(smoothProgress);
-                
-                // カメラ位置を更新
-                this.camera.position.set(pos.x, pos.y, pos.z);
-                this.camera.lookAt(pos.lookAt.x, pos.lookAt.y, pos.lookAt.z);
-                
-                // 車は回転しない（削除）
-                
-                break;
-            }
-        }
-    }
     
     // 線形補間
     lerp(start, end, t) {
@@ -2113,50 +1571,6 @@ class CarConfigurator {
         return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     }
     
-    initializeUI() {
-        console.log('\n=== Initializing UI ===');
-        
-        // デフォルトでモデルタブをアクティブに
-        const modelTab = document.querySelector('.tab-btn[data-tab="models"]');
-        const modelPanel = document.getElementById('models-panel');
-        console.log('Model tab found:', modelTab);
-        console.log('Model panel found:', modelPanel);
-        
-        if (modelTab && modelPanel) {
-            modelTab.classList.add('active');
-            modelPanel.classList.add('active');
-            console.log('Set model tab and panel as active');
-        }
-        
-        // すべてのタブパネルの状態を確認
-        const allPanels = document.querySelectorAll('.tab-panel');
-        console.log('\nAll panels status:');
-        allPanels.forEach(panel => {
-            console.log(`Panel ${panel.id}: classes = ${panel.classList.toString()}`);
-        });
-        
-        // 初期カラーオプションをアクティブに
-        const firstColorOption = document.querySelector('.color-option');
-        if (firstColorOption) {
-            firstColorOption.classList.add('active');
-            console.log('Set first color option as active');
-        }
-        
-        console.log('=== UI Initialization complete ===\n');
-    }
-    
-    animate() {
-        requestAnimationFrame(() => this.animate());
-        
-        // プレビュー中またはムービー再生中でない場合のみコントロールを更新
-        if (!this.cameraPreviewActive && !this.moviePlaying) {
-            this.controls.update();
-        }
-        
-        // 車の自動回転を削除
-        
-        this.renderer.render(this.scene, this.camera);
-    }
     
     previewCameraPath(pathConfig) {
         if (this.moviePlaying) {
@@ -2197,12 +1611,12 @@ class CarConfigurator {
             
             // 詳細なデバッグログ
             if (t === 0 || Math.abs(t - 0.25) < 0.01 || Math.abs(t - 0.5) < 0.01 || Math.abs(t - 0.75) < 0.01 || Math.abs(t - 1) < 0.01) {
-                console.log(`\n=== Camera Animation Debug t=${t.toFixed(2)} ===`);
-                console.log(`Interpolated position: x=${x.toFixed(3)}, y=${y.toFixed(3)}, z=${z.toFixed(3)}`);
-                console.log(`Start height: ${pathConfig.start.y}, End height: ${pathConfig.end.y}`);
-                console.log(`Camera world position:`, this.camera.position.toArray().map(v => v.toFixed(3)));
-                console.log(`Camera FOV: ${this.camera.fov}°`);
-                console.log(`Camera near/far: ${this.camera.near}/${this.camera.far}`);
+                log(`\n=== Camera Animation Debug t=${t.toFixed(2)} ===`);
+                log(`Interpolated position: x=${x.toFixed(3)}, y=${y.toFixed(3)}, z=${z.toFixed(3)}`);
+                log(`Start height: ${pathConfig.start.y}, End height: ${pathConfig.end.y}`);
+                log(`Camera world position:`, this.camera.position.toArray().map(v => v.toFixed(3)));
+                log(`Camera FOV: ${this.camera.fov}°`);
+                log(`Camera near/far: ${this.camera.near}/${this.camera.far}`);
             }
             
             this.camera.position.set(x, y, z);
@@ -2212,7 +1626,7 @@ class CarConfigurator {
             switch (pathConfig.lookMode || 'lookAtCar') {
                 case 'lookAtCar':
                     // 車の中心を見る
-                    this.camera.lookAt(0, 0.5, 0);
+                    this.camera.lookAt(this.carBox.getCenter(new THREE.Vector3()));
                     break;
                 case 'lookForward':
                     // 進行方向を見る
@@ -2257,11 +1671,12 @@ class CarConfigurator {
                 // アニメーション終了
                 this.cameraPreviewActive = false;
                 this.controls.enabled = true;
+                this.setCameraView('front');
                 if (this.cameraEditor) {
                     this.cameraEditor.draw(); // エディターを更新
                 }
-                console.log('\n=== Camera Animation Complete ===');
-                console.log('Final camera position:', this.camera.position.toArray().map(v => v.toFixed(3)));
+                log('\n=== Camera Animation Complete ===');
+                log('Final camera position:', this.camera.position.toArray().map(v => v.toFixed(3)));
             }
         };
         
@@ -2270,647 +1685,5 @@ class CarConfigurator {
     
 }
 
-// CameraEditor2D クラス
-class CameraEditor2D {
-    constructor(canvas, carConfigurator) {
-        this.canvas = canvas;
-        this.ctx = canvas.getContext('2d');
-        this.carConfigurator = carConfigurator;
-        
-        // エディターの状態
-        this.startPoint = null;
-        this.endPoint = null;
-        this.cameraStartHeight = 1.5;  // 始点高さ
-        this.cameraEndHeight = 1.5;    // 終点高さ
-        this.animationSpeed = 1.0;
-        this.interpolationType = 'linear';
-        this.cameraLookMode = 'lookAtCar';
-        
-        // 角度指定用
-        this.cameraPan = 0;  // 水平回転角度
-        this.cameraTilt = 0; // 垂直回転角度
-        
-        // プリセット管理
-        this.presets = {
-            1: {
-                name: 'サイド',
-                startPoint: { x: -1.7071651090342679, z: -1.3711805555555556 },
-                endPoint: { x: -1.7320872274143302, z: 1.6510416666666667 },
-                cameraStartHeight: 0.3,
-                cameraEndHeight: 0.3,
-                animationSpeed: 0.5,
-                interpolationType: 'linear',
-                cameraLookMode: 'angle',
-                cameraPan: 92,
-                cameraTilt: 0,
-                fov: 30
-            },
-            2: {
-                name: 'リア',
-                startPoint: { x: -0.8348909657320879, z: 2.2954861111111104 },
-                endPoint: { x: 0.8598130841121493, z: 2.228819444444444 },
-                cameraStartHeight: 0.4,
-                cameraEndHeight: 0.4,
-                animationSpeed: 0.5,
-                interpolationType: 'linear',
-                cameraLookMode: 'angle',
-                cameraPan: 1,
-                cameraTilt: 0,
-                fov: 30
-            },
-            3: {
-                name: 'フロント',
-                startPoint: { x: 0.9375, z: -2.5 },
-                endPoint: { x: -0.6875, z: -2.5 },
-                cameraStartHeight: 0.3,
-                cameraEndHeight: 0.3,
-                animationSpeed: 0.5,
-                interpolationType: 'linear',
-                cameraLookMode: 'angle',
-                cameraPan: 180,
-                cameraTilt: 0,
-                fov: 30
-            }
-        };
-        
-        this.currentPresetSlot = null;
-        
-        // キャンバスのスケール設定
-        this.scale = 30; // キャンバスサイズに合わせて調整
-        this.offsetX = canvas.width / 2;
-        this.offsetY = canvas.height / 2;
-        
-        // イベントリスナー設定
-        this.setupEventListeners();
-        
-        // 初期描画
-        this.draw();
-    }
-    
-    setupEventListeners() {
-        this.canvas.addEventListener('click', (e) => {
-            const rect = this.canvas.getBoundingClientRect();
-            const x = e.clientX - rect.left;
-            const y = e.clientY - rect.top;
-            
-            // キャンバスの表示サイズとレンダリングサイズの比率を計算
-            const scaleX = this.canvas.width / rect.width;
-            const scaleY = this.canvas.height / rect.height;
-            
-            // 正しいキャンバス座標を計算
-            const canvasX = x * scaleX;
-            const canvasY = y * scaleY;
-            
-            // ピクセル座標を3D空間座標に変換
-            const worldX = (canvasX - this.offsetX) / this.scale;
-            const worldZ = (canvasY - this.offsetY) / this.scale;
-            
-            if (!this.startPoint) {
-                this.startPoint = { x: worldX, z: worldZ };
-                this.updateStatus('終点を選択してください');
-            } else if (!this.endPoint) {
-                this.endPoint = { x: worldX, z: worldZ };
-                this.updateStatus('パスが設定されました');
-            } else {
-                // 既存のパスがある場合は新しく始める
-                this.startPoint = { x: worldX, z: worldZ };
-                this.endPoint = null;
-                this.updateStatus('終点を選択してください');
-            }
-            
-            this.draw();
-        });
-        
-        // 補間タイプの変更
-        const interpolationSelect = document.getElementById('interpolationType');
-        if (interpolationSelect) {
-            interpolationSelect.addEventListener('change', (e) => {
-                this.interpolationType = e.target.value;
-            });
-        }
-        
-        // カメラの向きモードの変更
-        const lookModeSelect = document.getElementById('cameraLookMode');
-        if (lookModeSelect) {
-            lookModeSelect.addEventListener('change', (e) => {
-                this.cameraLookMode = e.target.value;
-                // 角度コントロールの表示切り替え
-                const angleControls = document.getElementById('angleControls');
-                if (angleControls) {
-                    angleControls.style.display = e.target.value === 'angle' ? 'block' : 'none';
-                }
-                this.draw(); // ビューを更新
-            });
-        }
-        
-        // 角度スライダーのイベントリスナー
-        const panSlider = document.getElementById('cameraPan');
-        const panValue = document.getElementById('panValue');
-        const tiltSlider = document.getElementById('cameraTilt');
-        const tiltValue = document.getElementById('tiltValue');
-        
-        if (panSlider && panValue) {
-            panSlider.addEventListener('input', (e) => {
-                this.cameraPan = parseFloat(e.target.value);
-                panValue.textContent = this.cameraPan;
-                this.draw(); // ビューを更新
-            });
-        }
-        
-        if (tiltSlider && tiltValue) {
-            tiltSlider.addEventListener('input', (e) => {
-                this.cameraTilt = parseFloat(e.target.value);
-                tiltValue.textContent = this.cameraTilt;
-                this.draw(); // ビューを更新
-            });
-        }
-    }
-    
-    draw() {
-        // キャンバスをクリア
-        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-        
-        // グリッドを描画
-        this.drawGrid();
-        
-        // 車を描画（中心に固定）
-        this.drawCar();
-        
-        // 現在のカメラ位置を描画
-        this.drawCurrentCamera();
-        
-        // パスを描画
-        if (this.startPoint) {
-            this.drawPoint(this.startPoint, '#00ff00', '始点');
-        }
-        if (this.endPoint) {
-            this.drawPoint(this.endPoint, '#ff0000', '終点');
-        }
-        if (this.startPoint && this.endPoint) {
-            this.drawPath();
-        }
-    }
-    
-    drawGrid() {
-        this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-        this.ctx.lineWidth = 1;
-        
-        // 垂直線
-        for (let x = 0; x < this.canvas.width; x += this.scale) {
-            this.ctx.beginPath();
-            this.ctx.moveTo(x, 0);
-            this.ctx.lineTo(x, this.canvas.height);
-            this.ctx.stroke();
-        }
-        
-        // 水平線
-        for (let y = 0; y < this.canvas.height; y += this.scale) {
-            this.ctx.beginPath();
-            this.ctx.moveTo(0, y);
-            this.ctx.lineTo(this.canvas.width, y);
-            this.ctx.stroke();
-        }
-        
-        // 中心軸を強調
-        this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-        this.ctx.beginPath();
-        this.ctx.moveTo(this.offsetX, 0);
-        this.ctx.lineTo(this.offsetX, this.canvas.height);
-        this.ctx.moveTo(0, this.offsetY);
-        this.ctx.lineTo(this.canvas.width, this.offsetY);
-        this.ctx.stroke();
-    }
-    
-    drawCar() {
-        const carWidth = 1.8 * this.scale;
-        const carLength = 4.5 * this.scale;
-        
-        // 車体
-        this.ctx.fillStyle = 'rgba(100, 100, 100, 0.8)';
-        this.ctx.fillRect(
-            this.offsetX - carWidth / 2,
-            this.offsetY - carLength / 2,
-            carWidth,
-            carLength
-        );
-        
-        // 車の向き（前方）を示す三角形
-        this.ctx.fillStyle = 'rgba(255, 40, 0, 0.8)';
-        this.ctx.beginPath();
-        this.ctx.moveTo(this.offsetX, this.offsetY - carLength / 2 - 10);
-        this.ctx.lineTo(this.offsetX - 10, this.offsetY - carLength / 2);
-        this.ctx.lineTo(this.offsetX + 10, this.offsetY - carLength / 2);
-        this.ctx.closePath();
-        this.ctx.fill();
-        
-        // 車のラベル
-        this.ctx.fillStyle = '#ffffff';
-        this.ctx.font = '12px sans-serif';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('車', this.offsetX, this.offsetY + 4);
-    }
-    
-    drawCurrentCamera() {
-        if (!this.carConfigurator.camera) return;
-        
-        const camX = this.carConfigurator.camera.position.x;
-        const camZ = this.carConfigurator.camera.position.z;
-        
-        const pixelX = this.offsetX + camX * this.scale;
-        const pixelY = this.offsetY + camZ * this.scale;
-        
-        // カメラアイコン
-        this.ctx.fillStyle = 'rgba(255, 255, 0, 0.8)';
-        this.ctx.beginPath();
-        this.ctx.arc(pixelX, pixelY, 6, 0, Math.PI * 2);
-        this.ctx.fill();
-        
-        // カメラの向きを表示
-        this.drawCameraDirection(pixelX, pixelY, camX, camZ);
-    }
-    
-    drawPoint(point, color, label) {
-        const pixelX = this.offsetX + point.x * this.scale;
-        const pixelY = this.offsetY + point.z * this.scale;
-        
-        // ポイント
-        this.ctx.fillStyle = color;
-        this.ctx.beginPath();
-        this.ctx.arc(pixelX, pixelY, 8, 0, Math.PI * 2);
-        this.ctx.fill();
-        
-        // ラベル
-        this.ctx.fillStyle = '#ffffff';
-        this.ctx.font = '12px sans-serif';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText(label, pixelX, pixelY - 12);
-    }
-    
-    drawPath() {
-        const startPixelX = this.offsetX + this.startPoint.x * this.scale;
-        const startPixelY = this.offsetY + this.startPoint.z * this.scale;
-        const endPixelX = this.offsetX + this.endPoint.x * this.scale;
-        const endPixelY = this.offsetY + this.endPoint.z * this.scale;
-        
-        // パスライン
-        this.ctx.strokeStyle = 'rgba(255, 40, 0, 0.8)';
-        this.ctx.lineWidth = 3;
-        this.ctx.setLineDash([5, 5]);
-        this.ctx.beginPath();
-        this.ctx.moveTo(startPixelX, startPixelY);
-        this.ctx.lineTo(endPixelX, endPixelY);
-        this.ctx.stroke();
-        this.ctx.setLineDash([]);
-        
-        // 中間点のサンプル表示
-        const steps = 5;
-        for (let i = 1; i < steps; i++) {
-            const t = i / steps;
-            const x = startPixelX + (endPixelX - startPixelX) * t;
-            const y = startPixelY + (endPixelY - startPixelY) * t;
-            
-            this.ctx.fillStyle = 'rgba(255, 40, 0, 0.5)';
-            this.ctx.beginPath();
-            this.ctx.arc(x, y, 3, 0, Math.PI * 2);
-            this.ctx.fill();
-        }
-    }
-    
-    drawCameraDirection(pixelX, pixelY, camX, camZ) {
-        let angle;
-        
-        switch (this.cameraLookMode) {
-            case 'lookAtCar':
-                // 車の中心を向く
-                angle = Math.atan2(-camZ, -camX);
-                break;
-            case 'lookForward':
-                // 進行方向を向く
-                if (this.startPoint && this.endPoint) {
-                    const dx = this.endPoint.x - this.startPoint.x;
-                    const dz = this.endPoint.z - this.startPoint.z;
-                    angle = Math.atan2(dz, dx);
-                } else {
-                    angle = 0;
-                }
-                break;
-            case 'parallel':
-                // 平行移動（前方固定）
-                angle = -Math.PI / 2; // 北向き（車の前方）
-                break;
-            case 'custom':
-                // 終点方向を向く
-                if (this.endPoint) {
-                    const dx = this.endPoint.x - camX;
-                    const dz = this.endPoint.z - camZ;
-                    angle = Math.atan2(dz, dx);
-                } else {
-                    angle = 0;
-                }
-                break;
-            case 'angle':
-                // 角度指定
-                angle = (this.cameraPan * Math.PI) / 180;
-                break;
-            default:
-                angle = 0;
-        }
-        
-        // 向きを矢印で表示
-        this.ctx.strokeStyle = 'rgba(255, 255, 0, 0.8)';
-        this.ctx.lineWidth = 2;
-        this.ctx.beginPath();
-        this.ctx.moveTo(pixelX, pixelY);
-        this.ctx.lineTo(
-            pixelX + Math.cos(angle) * 20,
-            pixelY + Math.sin(angle) * 20
-        );
-        this.ctx.stroke();
-        
-        // 矢印の先端
-        this.ctx.beginPath();
-        this.ctx.moveTo(
-            pixelX + Math.cos(angle) * 20,
-            pixelY + Math.sin(angle) * 20
-        );
-        this.ctx.lineTo(
-            pixelX + Math.cos(angle - 0.3) * 15,
-            pixelY + Math.sin(angle - 0.3) * 15
-        );
-        this.ctx.moveTo(
-            pixelX + Math.cos(angle) * 20,
-            pixelY + Math.sin(angle) * 20
-        );
-        this.ctx.lineTo(
-            pixelX + Math.cos(angle + 0.3) * 15,
-            pixelY + Math.sin(angle + 0.3) * 15
-        );
-        this.ctx.stroke();
-    }
-    
-    updateStatus(text) {
-        const statusElement = document.getElementById('editorStatus');
-        if (statusElement) {
-            statusElement.textContent = text;
-        }
-    }
-    
-    clearPath() {
-        this.startPoint = null;
-        this.endPoint = null;
-        this.updateStatus('始点を選択してください');
-        this.draw();
-    }
-    
-    previewPath() {
-        if (!this.startPoint || !this.endPoint) {
-            alert('始点と終点を設定してください');
-            return;
-        }
-        
-        // カメラアニメーションのプレビュー実行
-        console.log('\n========== PREVIEW PATH START ==========');
-        console.log('Start height:', this.cameraStartHeight, 'End height:', this.cameraEndHeight);
-        console.log('Start position:', this.startPoint);
-        console.log('End position:', this.endPoint);
-        console.log('Look mode:', this.cameraLookMode);
-        console.log('========================================\n');
-        
-        const pathConfig = {
-            start: { ...this.startPoint, y: this.cameraStartHeight },
-            end: { ...this.endPoint, y: this.cameraEndHeight },
-            duration: 3000 / this.animationSpeed,
-            interpolation: this.interpolationType,
-            lookMode: this.cameraLookMode
-        };
-        
-        // 角度モードの場合は角度情報を追加
-        if (this.cameraLookMode === 'angle') {
-            pathConfig.angles = {
-                pan: this.cameraPan,
-                tilt: this.cameraTilt
-            };
-        }
-        
-        this.carConfigurator.previewCameraPath(pathConfig);
-    }
-    
-    applyPath() {
-        if (!this.startPoint || !this.endPoint) {
-            alert('始点と終点を設定してください');
-            return;
-        }
-        
-        // 設定をJSONとして出力（将来の保存機能用）
-        const pathConfig = {
-            start: { ...this.startPoint, y: this.cameraStartHeight },
-            end: { ...this.endPoint, y: this.cameraEndHeight },
-            speed: this.animationSpeed,
-            interpolation: this.interpolationType,
-            lookMode: this.cameraLookMode
-        };
-        
-        if (this.cameraLookMode === 'angle') {
-            pathConfig.angles = {
-                pan: this.cameraPan,
-                tilt: this.cameraTilt
-            };
-        }
-        
-        console.log('Camera path configuration:', JSON.stringify(pathConfig, null, 2));
-        alert('カメラパスが適用されました（コンソールに設定が出力されています）');
-    }
-    
-    loadPreset(slotNumber) {
-        const preset = this.presets[slotNumber];
-        if (!preset) {
-            alert(`プリセット${slotNumber}は保存されていません`);
-            return;
-        }
-        
-        // プリセット値を適用
-        this.startPoint = { ...preset.startPoint };
-        this.endPoint = { ...preset.endPoint };
-        this.cameraStartHeight = preset.cameraStartHeight;
-        this.cameraEndHeight = preset.cameraEndHeight;
-        this.animationSpeed = preset.animationSpeed;
-        this.interpolationType = preset.interpolationType;
-        this.cameraLookMode = preset.cameraLookMode;
-        this.cameraPan = preset.cameraPan;
-        this.cameraTilt = preset.cameraTilt;
-        
-        // FOVも適用
-        if (preset.fov !== undefined) {
-            this.carConfigurator.cameraSettings.fov = preset.fov;
-            this.carConfigurator.camera.fov = preset.fov;
-            this.carConfigurator.camera.updateProjectionMatrix();
-            
-            // UIのFOVスライダーも更新
-            const cameraFOVEditorSlider = document.getElementById('cameraFOVEditor');
-            const cameraFOVEditorValue = document.getElementById('cameraFOVEditorValue');
-            if (cameraFOVEditorSlider) cameraFOVEditorSlider.value = preset.fov;
-            if (cameraFOVEditorValue) cameraFOVEditorValue.textContent = preset.fov + '°';
-            
-            // ガレージ設定モーダルのFOVスライダーも更新
-            const cameraFOVSlider = document.getElementById('cameraFOV');
-            const cameraFOVValue = document.getElementById('cameraFOVValue');
-            if (cameraFOVSlider) cameraFOVSlider.value = preset.fov;
-            if (cameraFOVValue) cameraFOVValue.textContent = preset.fov + '°';
-        }
-        
-        // UIを更新
-        this.updateUIValues();
-        
-        // 角度コントロールの表示
-        const angleControls = document.getElementById('angleControls');
-        if (angleControls) {
-            angleControls.style.display = this.cameraLookMode === 'angle' ? 'block' : 'none';
-        }
-        
-        this.updateStatus(`プリセット${slotNumber}を読み込みました`);
-        this.draw();
-        
-        // プリセットボタンのスタイルを更新
-        this.updatePresetButtonStyles(slotNumber);
-    }
-    
-    savePreset() {
-        if (!this.startPoint || !this.endPoint) {
-            alert('始点と終点を設定してください');
-            return;
-        }
-        
-        if (!this.currentPresetSlot) {
-            alert('保存先のプリセット番号を選択してください');
-            return;
-        }
-        
-        // 現在の設定を保存（FOVも含む）
-        this.presets[this.currentPresetSlot] = {
-            startPoint: { ...this.startPoint },
-            endPoint: { ...this.endPoint },
-            cameraStartHeight: this.cameraStartHeight,
-            cameraEndHeight: this.cameraEndHeight,
-            animationSpeed: this.animationSpeed,
-            interpolationType: this.interpolationType,
-            cameraLookMode: this.cameraLookMode,
-            cameraPan: this.cameraPan,
-            cameraTilt: this.cameraTilt,
-            fov: this.carConfigurator.cameraSettings.fov
-        };
-        
-        alert(`プリセット${this.currentPresetSlot}に保存しました`);
-        this.updateStatus(`プリセット${this.currentPresetSlot}に保存しました`);
-    }
-    
-    updatePresetButtonStyles(activeSlot = null) {
-        // すべてのプリセットボタンのスタイルをリセット
-        for (let i = 1; i <= 3; i++) {
-            const btn = document.getElementById(`preset${i}`);
-            if (btn) {
-                btn.classList.remove('active');
-                if (this.presets[i]) {
-                    btn.classList.add('saved');
-                } else {
-                    btn.classList.remove('saved');
-                }
-            }
-        }
-        
-        // アクティブなスロットをハイライト
-        if (activeSlot) {
-            const activeBtn = document.getElementById(`preset${activeSlot}`);
-            if (activeBtn) {
-                activeBtn.classList.add('active');
-            }
-            this.currentPresetSlot = activeSlot;
-        }
-    }
-    
-    testLowHeight() {
-        // 低高度テスト設定
-        this.startPoint = { x: -2, z: 0 };
-        this.endPoint = { x: 2, z: 0 };
-        this.cameraStartHeight = 0.1;  // 最低高度
-        this.cameraEndHeight = 0.3;    // 低い高度
-        this.animationSpeed = 0.5;     // ゆっくり
-        this.interpolationType = 'linear';
-        this.cameraLookMode = 'lookAtCar';
-        
-        // UIを更新
-        this.updateUIValues();
-        
-        console.log('\n=== LOW HEIGHT TEST ===');
-        console.log('Heights: 0.1m -> 0.3m');
-        console.log('====================\n');
-        
-        this.updateStatus('低高度テスト設定を適用しました');
-        this.draw();
-        
-        // 自動的にプレビューを開始
-        setTimeout(() => this.previewPath(), 100);
-    }
-    
-    testHighHeight() {
-        // 高高度テスト設定
-        this.startPoint = { x: -2, z: 0 };
-        this.endPoint = { x: 2, z: 0 };
-        this.cameraStartHeight = 1.0;  // 中間高度
-        this.cameraEndHeight = 5.0;    // 最高高度
-        this.animationSpeed = 0.5;     // ゆっくり
-        this.interpolationType = 'linear';
-        this.cameraLookMode = 'lookAtCar';
-        
-        // UIを更新
-        this.updateUIValues();
-        
-        console.log('\n=== HIGH HEIGHT TEST ===');
-        console.log('Heights: 1.0m -> 5.0m');
-        console.log('====================\n');
-        
-        this.updateStatus('高高度テスト設定を適用しました');
-        this.draw();
-        
-        // 自動的にプレビューを開始
-        setTimeout(() => this.previewPath(), 100);
-    }
-    
-    updateUIValues() {
-        // 高さスライダーの更新
-        const startHeightSlider = document.getElementById('cameraStartHeight');
-        if (startHeightSlider) {
-            startHeightSlider.value = this.cameraStartHeight;
-            const startHeightValue = document.getElementById('startHeightValue');
-            if (startHeightValue) startHeightValue.textContent = this.cameraStartHeight.toFixed(1);
-        }
-        
-        const endHeightSlider = document.getElementById('cameraEndHeight');
-        if (endHeightSlider) {
-            endHeightSlider.value = this.cameraEndHeight;
-            const endHeightValue = document.getElementById('endHeightValue');
-            if (endHeightValue) endHeightValue.textContent = this.cameraEndHeight.toFixed(1);
-        }
-        
-        const speedSlider = document.getElementById('cameraSpeed');
-        if (speedSlider) {
-            speedSlider.value = this.animationSpeed;
-            const speedValue = document.getElementById('speedValue');
-            if (speedValue) speedValue.textContent = this.animationSpeed.toFixed(1);
-        }
-        
-        const interpolationType = document.getElementById('interpolationType');
-        if (interpolationType) interpolationType.value = this.interpolationType;
-        
-        const cameraLookMode = document.getElementById('cameraLookMode');
-        if (cameraLookMode) cameraLookMode.value = this.cameraLookMode;
-    }
-}
-
-// モジュールスクリプトはデフォルトでdeferされるので、DOMが準備できている
-console.log('\n========== MAIN.JS LOADED ==========');
-console.log('Creating CarConfigurator instance...');
 const configurator = new CarConfigurator();
-console.log('CarConfigurator instance created');
-
-// グローバルにアクセスできるように
 window.configurator = configurator;
