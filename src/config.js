@@ -98,7 +98,7 @@ export const FINISHES = {
 };
 
 export const WHEEL_FINISHES = {
-    silver: { name: 'シルバー', color: '#c9cbcd', metalness: 0.92, roughness: 0.26 },
+    silver: { name: 'シルバー', color: '#b2b5b8', metalness: 0.92, roughness: 0.26 },
     polished: { name: 'ポリッシュ', color: '#e8eaec', metalness: 1.0, roughness: 0.08 },
     gunmetal: { name: 'ガンメタル', color: '#474a4f', metalness: 0.9, roughness: 0.3 },
     black: { name: 'グロスブラック', color: '#101012', metalness: 0.6, roughness: 0.18 },
@@ -113,6 +113,15 @@ export const GLASS_TINTS = {
     dark: { name: 'ダークスモーク', color: '#060809', opacity: 0.88 }
 };
 
+/** 内装レザー。元モデルは黒一色なので、色と粗さをここで与える */
+export const INTERIORS = {
+    black: { name: 'チャコール', color: '#17171a', swatch: '#26262a' },
+    tan: { name: 'タン', color: '#8a4f28', swatch: '#a5683a' },
+    ivory: { name: 'アイボリー', color: '#cdbb98', swatch: '#dccfb4' },
+    cranberry: { name: 'クランベリー', color: '#5a1218', swatch: '#74202a' },
+    navy: { name: 'ネイビー', color: '#1a2744', swatch: '#2b3d66' }
+};
+
 /**
  * 背景環境。model が null の場合はスタジオ（床のみ）。
  * transform はガレージ設定モーダルの初期値。
@@ -125,7 +134,9 @@ export const ENVIRONMENTS = {
         exposure: 1.15,
         fog: [7, 26],
         shadowScale: 1,
-        transform: { scale: 1, height: 0, x: 0, z: 0, rotation: 0, shadowFloorY: 0.01 }
+        transform: { scale: 1, height: 0, x: 0, z: 0, rotation: 0, shadowFloorY: 0.002, shadowFloorOpacity: 0.15, shadowFloorVisible: true },
+        reflection: { rigIntensity: 0.6, ambient: 0.05 },
+        lights: { key: 0.9, area: 0.38, hemi: 0.15, rim: 1 }
     },
     scifi: {
         name: 'SFガレージ',
@@ -135,7 +146,9 @@ export const ENVIRONMENTS = {
         fog: [12, 45],
         shadowScale: 0.6,
         envMapIntensity: 0.5,
-        transform: { scale: 0.5, height: 0.6, x: 1.3, z: 1.0, rotation: 0, shadowFloorY: 0.03 }
+        transform: { scale: 0.5, height: 0.6, x: 1.3, z: 1.0, rotation: 0, shadowFloorY: 0.02, shadowFloorOpacity: 0.5, shadowFloorVisible: true },
+        reflection: { rigIntensity: 0.55, ambient: 0.12 },
+        lights: { key: 0.85, area: 0.5, hemi: 0.5, rim: 0.6 }
     },
     parking: {
         name: 'パーキング',
@@ -145,15 +158,20 @@ export const ENVIRONMENTS = {
         fog: [10, 40],
         shadowScale: 1.5,
         envMapIntensity: 0.25,
-        transform: { scale: 0.1, height: -0.03, x: 0, z: 0, rotation: 0, shadowFloorY: 0.01 }
+        transform: { scale: 0.1, height: -0.03, x: 0, z: 0, rotation: 0, shadowFloorY: 0.01, shadowFloorOpacity: 0.5, shadowFloorVisible: true },
+        reflection: { rigIntensity: 0.45, ambient: 0.12 },
+        lights: { key: 1, area: 0.5, hemi: 0.6, rim: 0.6 }
     }
 };
 
+/**
+ * カメラビュー。direction は車の中心から見たカメラの方向で、距離は画面比に合わせて自動計算する。
+ */
 export const CAMERA_VIEWS = {
-    front: { x: -3, y: 1.2, z: -3 },
-    side: { x: 3.5, y: 1.2, z: 0 },
-    rear: { x: 3, y: 1.2, z: 3 },
-    top: { x: 0.5, y: 5.5, z: 0.5 }
+    front: { direction: [-1, 0.28, -1.02] },
+    side: { direction: [-1, 0.13, 0] },
+    rear: { direction: [-1, 0.32, 1.05] },
+    top: { direction: [-0.02, 1, 0.001] }
 };
 
 export const DEFAULT_CONFIG = {
@@ -162,6 +180,7 @@ export const DEFAULT_CONFIG = {
     finish: COLORS[0].finish,
     wheels: 'silver',
     glass: 'clear',
+    interior: 'black',
     environment: 'scifi'
 };
 

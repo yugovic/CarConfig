@@ -1,6 +1,6 @@
 // マテリアル関連。GLB のマテリアル名をもとにパーツを分類し、写実的なPBR設定に置き換える。
 import * as THREE from 'three';
-import { FINISHES, WHEEL_FINISHES, GLASS_TINTS, log } from './config.js';
+import { FINISHES, WHEEL_FINISHES, GLASS_TINTS, INTERIORS, log } from './config.js';
 
 /**
  * マテリアル名の接頭辞でパーツ種別を判定する。
@@ -41,35 +41,52 @@ function partTypeFor(materialName) {
 }
 
 /**
- * メタリックフレーク用の微細ノーマルマップを生成する。
- * ランダムな法線を高頻度でリピートし、クリアコートの下で細かい粒状の反射を作る。
+ * メタリックフレーク。塗装の法線を細かい粒ごとに少しずつ傾け、光の当たり方で粒がきらめくようにする。
+ * モデルのUVに頼らずワールド座標で粒を決め、画面上の粒の大きさがほぼ一定になるよう距離で切り替える。
+ * クリアコートの法線は傾けないので、表面のつやは滑らかなまま残る。
  */
-export function createFlakeNormalMap(size = 256) {
-    const data = new Uint8Array(size * size * 4);
-    for (let i = 0; i < size * size; i++) {
-        let x = Math.random() * 2 - 1;
-        let y = Math.random() * 2 - 1;
-        let z = 1.0 + Math.random() * 1.5;
-        const len = Math.hypot(x, y, z);
-        x /= len; y /= len; z /= len;
-        data[i * 4] = Math.round((x * 0.5 + 0.5) * 255);
-        data[i * 4 + 1] = Math.round((y * 0.5 + 0.5) * 255);
-        data[i * 4 + 2] = Math.round((z * 0.5 + 0.5) * 255);
-        data[i * 4 + 3] = 255;
-    }
-    const tex = new THREE.DataTexture(data, size, size);
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(70, 70);
-    tex.magFilter = THREE.LinearFilter;
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.generateMipmaps = true;
-    tex.anisotropy = 8;
-    tex.needsUpdate = true;
-    return tex;
+function installFlakes(material) {
+    const uniforms = { flakeStrength: { value: 0 } };
+    material.userData.flakes = uniforms;
+    material.onBeforeCompile = (shader) => {
+        shader.uniforms.flakeStrength = uniforms.flakeStrength;
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', '#include <common>\nvarying vec3 vFlakePos;')
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFlakePos = (modelMatrix * vec4(position, 1.0)).xyz;');
+        shader.fragmentShader = shader.fragmentShader
+            .replace('#include <common>', `#include <common>
+                varying vec3 vFlakePos;
+                uniform float flakeStrength;
+                vec3 flakeCell(vec3 p) {
+                    p = fract(floor(p) * vec3(0.1031, 0.1030, 0.0973));
+                    p += dot(p, p.yxz + 33.33);
+                    return fract((p.xxy + p.yxx) * p.zyx) * 2.0 - 1.0;
+                }`)
+            .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+                if (flakeStrength > 0.0) {
+                    float footprint = max(length(fwidth(vFlakePos)), 1e-6);
+                    float level = max(log2(footprint * 1.3 / 0.0005), 0.0);
+                    float base = floor(level);
+                    vec3 n0 = flakeCell(vFlakePos / (0.0005 * exp2(base)) + 500.0);
+                    vec3 n1 = flakeCell(vFlakePos / (0.0005 * exp2(base + 1.0)) + 500.0);
+                    vec3 flake = mix(n0, n1, level - base);
+                    normal = normalize(normal + flake * flakeStrength * exp2(-level * 1.5));
+                }`)
+            // 車体の下端は自分の影になった床を映すので、床に近いほど映り込みを弱める
+            .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+                {
+                    float nearFloor = mix(0.3, 1.0, smoothstep(0.08, 0.36, vFlakePos.y));
+                    reflectedLight.indirectDiffuse *= nearFloor;
+                    reflectedLight.indirectSpecular *= nearFloor;
+                    #ifdef USE_CLEARCOAT
+                        clearcoatSpecularIndirect *= nearFloor;
+                    #endif
+                }`);
+    };
 }
 
 /** 塗装の仕上げをマテリアルに適用する */
-export function applyFinish(material, finishId, flakeMap) {
+export function applyFinish(material, finishId) {
     const f = FINISHES[finishId] || FINISHES.solid;
     material.metalness = f.metalness;
     material.roughness = f.roughness;
@@ -80,25 +97,20 @@ export function applyFinish(material, finishId, flakeMap) {
         material.iridescenceIOR = f.iridescenceIOR || 1.3;
         material.iridescenceThicknessRange = [100, 400];
     }
-    if (f.flakes > 0 && flakeMap) {
-        material.normalMap = flakeMap;
-        material.normalScale.set(f.flakes, f.flakes);
-    } else {
-        material.normalMap = null;
-        material.normalScale.set(1, 1);
-    }
+    material.userData.flakes.flakeStrength.value = f.flakes;
     material.envMapIntensity = finishId === 'matte' ? 0.6 : 1.0;
     material.needsUpdate = true;
 }
 
 /** ボディ塗装用の MeshPhysicalMaterial を生成する */
-export function createPaintMaterial(colorHex, finishId, flakeMap) {
+export function createPaintMaterial(colorHex, finishId) {
     const mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(colorHex),
         side: THREE.FrontSide
     });
     mat.name = 'CarPaint';
-    applyFinish(mat, finishId, flakeMap);
+    installFlakes(mat);
+    applyFinish(mat, finishId);
     return mat;
 }
 
@@ -118,6 +130,40 @@ export function applyGlassTint(materials, tintId) {
     for (const mat of materials) {
         mat.color.set(t.color);
         mat.opacity = t.opacity;
+        mat.needsUpdate = true;
+    }
+}
+
+export function applyInterior(materials, id) {
+    const t = INTERIORS[id] || INTERIORS.black;
+    for (const mat of materials) mat.color.set(t.color);
+}
+
+/** 灯火類の点灯。レンズの写真テクスチャを発光色に使うので、前は白く、後ろは赤く光る */
+export function applyLights(materials, on) {
+    for (const mat of materials) {
+        if (!mat.userData.lamp) {
+            mat.userData.lamp = true;
+            // 1枚の写真に全灯火が入っているため、色と前後で光り方を分ける（ウインカーは点灯しない）
+            mat.onBeforeCompile = (shader) => {
+                shader.vertexShader = shader.vertexShader
+                    .replace('#include <common>', '#include <common>\nvarying float vLampZ;')
+                    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLampZ = (modelMatrix * vec4(position, 1.0)).z;');
+                shader.fragmentShader = shader.fragmentShader
+                    .replace('#include <common>', '#include <common>\nvarying float vLampZ;')
+                    .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+                        {
+                            vec3 e = totalEmissiveRadiance;
+                            float peak = max(max(e.r, e.g), max(e.b, 1e-4));
+                            float white = smoothstep(0.55, 0.85, e.b / peak) * step(vLampZ, 0.0);
+                            float red = (1.0 - smoothstep(0.12, 0.3, e.g / peak)) * step(0.0, vLampZ);
+                            totalEmissiveRadiance = e * white * vec3(2.6, 2.35, 1.9) + e * red * 1.6;
+                        }`);
+            };
+        }
+        mat.emissive.set(on ? 0xffffff : 0x000000);
+        mat.emissiveMap = mat.map;
+        mat.emissiveIntensity = on ? 2.4 : 0;
         mat.needsUpdate = true;
     }
 }
@@ -147,10 +193,10 @@ function toPhysical(mat, overrides = {}) {
  * @returns {{parts: object, materials: THREE.Material[]}} 分類済みパーツと生成したマテリアル
  */
 export function prepareCarModel(root, options) {
-    const { bodyColor, finish, wheels, glass, flakeMap } = options;
+    const { bodyColor, finish, wheels, glass, interior } = options;
     const parts = emptyParts();
     const created = [];
-    const paintMaterial = createPaintMaterial(bodyColor, finish, flakeMap);
+    const paintMaterial = createPaintMaterial(bodyColor, finish);
     created.push(paintMaterial);
 
     root.traverse((child) => {
@@ -203,8 +249,7 @@ export function prepareCarModel(root, options) {
                 // 車内は本来ボディに遮られて暗いが、面光源は影を落とさないため明るくなりすぎる。
                 // 反射環境を弱め、色も暗めに補正して室内の暗さを再現する
                 case 'leather':
-                    out = toPhysical(mat, { metalness: 0.0, roughness: 0.7, sheen: 0.15, sheenRoughness: 0.9, envMapIntensity: 0.15 });
-                    out.color.multiplyScalar(0.45);
+                    out = toPhysical(mat, { metalness: 0.0, roughness: 0.55, sheen: 0.15, sheenRoughness: 0.9, envMapIntensity: 0.35 });
                     break;
                 case 'plastic':
                     out = toPhysical(mat, { metalness: 0.0, roughness: 0.75, envMapIntensity: 0.12 });
@@ -229,6 +274,7 @@ export function prepareCarModel(root, options) {
 
     applyWheelFinish(parts.rim.map(p => p.material), wheels);
     applyGlassTint(parts.glass.map(p => p.material), glass);
+    applyInterior(parts.leather.map(p => p.material), interior);
 
     log('Car parts classified:', Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, v.length])));
     return { parts, materials: created, paintMaterial };
@@ -237,7 +283,6 @@ export function prepareCarModel(root, options) {
 /** 生成したマテリアルを解放する */
 export function disposeMaterials(materials) {
     for (const m of materials) {
-        // flakeMap など共有テクスチャは解放しない
         m.dispose();
     }
 }

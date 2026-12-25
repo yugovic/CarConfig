@@ -55,6 +55,9 @@ export function createComposer(renderer, scene, camera) {
             const p = renderer.getPixelRatio();
             smaa.setSize(w * p, h * p);
         },
+        setPixelRatio(p) {
+            composer.setPixelRatio(p);
+        },
         render() {
             composer.render();
         },
